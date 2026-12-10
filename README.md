@@ -114,6 +114,33 @@ imported through the local-project wizard.
 
 ### Prerequisites and images
 
+- **Install or check the Windows container services first:** run
+  `npm run prereqs:check` from a normal PowerShell to see what is missing, or
+  `npm run prereqs:install` from an elevated PowerShell to enable the Windows features and install or
+  update WSL (which provides `wslc.exe`). Containerd, nerdctl, the nat network, and BuildKit need a
+  containers-toolkit module, passed with `-ContainersToolkitPath`, plus the versions you choose
+  (`-ContainerdVersion`, `-BuildkitVersion`). The script never creates BuildKit builders. For the full
+  install, run from an elevated PowerShell:
+
+  ```powershell
+  .\scripts\install-prerequisites.ps1 -Install `
+    -ContainersToolkitPath 'C:\src\containers-toolkit\containers-toolkit.psd1' `
+    -ContainerdVersion '2.4.2' -BuildkitVersion '0.12.2'
+  ```
+
+  Restart Windows when the script says so, then run `npm run prereqs:check` until it reports all
+  required prerequisites present.
+
+  | Service | `-Install` action | Checked only |
+  | --- | --- | --- |
+  | Windows **Containers** feature | Enabled | Yes |
+  | Windows **Hyper-V** (`Microsoft-Hyper-V-All`) | Enabled | Yes |
+  | **WSL 2.9.3+** (provides `wslc.exe` for Linux containers) | Installed if absent (`wsl --install --no-distribution`), then `wsl --update` | Yes |
+  | **containerd**, **nerdctl**, Windows CNI plugins | Installed only with `-ContainersToolkitPath` and `-ContainerdVersion` | Service running and nerdctl reach containerd |
+  | **BuildKit** (`buildkitd` service) | Installed only with `-ContainersToolkitPath` and `-BuildkitVersion`; registered and started | Service running |
+  | **nat** HNS network | Not created | Yes, when the HNS module is available |
+  | **Docker CLI with Buildx** (for `build_project`) | Not installed | Yes; lists configured builders |
+  | **BuildKit builders** | Not created; configure per OS outside LCM | No |
 - Windows 11 Enterprise with Containers, Hyper-V, and WSL/WSLc available and configured.
 - Node.js 24 and this application's installed dependencies (`npm ci`).
 - `wslc.exe` and `nerdctl.exe` on the management process's trusted `PATH`.
@@ -321,6 +348,103 @@ Mutations return **HTTP 202** with an operation object, `Location: /v1/operation
   ]
 }
 ```
+
+### VS Code and other MCP clients
+
+LCM includes a separate **stdio MCP server** for IDE agents such as GitHub Copilot and Claude.
+It is a thin authenticated client of the existing management REST API, not a replacement backend
+or a new AI UI. It does not call an AI provider, start the management service, or spawn runtime commands.
+
+1. On the Windows management host, run `npm ci` and `npm run build`.
+2. Open this folder in **desktop VS Code on the same Windows machine**. The checked-in
+   [`.vscode/mcp.json`](./.vscode/mcp.json) launches `node dist/mcp/main.js`. Ensure Node.js 24
+   is on VS Code's PATH. The adapter automatically reads the port and credentials path from
+   `release/ContainerControl.settings.json`, independent of its working directory. For another
+   installation, set `LCM__Settings` in the server's `env` to that installation's settings file.
+3. Use **MCP: List Servers** in the Command Palette, select `lcm`, and start/trust it after
+   reviewing the configuration. There is no credential prompt. VS Code must run under the same
+   Windows account that owns the saved credentials.
+4. On the first LCM tool call, if the backend is not listening, MCP launches `ContainerControl.exe`
+   with the selected settings file. Because the executable requires administrator rights, Windows
+   shows a **UAC prompt**; approve it with the same account that owns the saved credentials. If
+   consent is declined, the tool returns an explicit error. Then MCP waits for backend health. Missing settings, inaccessible credentials,
+   decryption failures, unsupported OS, missing executable or startup timeout are explicit setup
+   errors; authentication is never bypassed.
+5. In agent mode, enable the LCM tools. For example: "Inspect this local project, list approved
+   container images, and show running Linux and Windows containers." Review build and deployment
+   tool approvals before allowing mutations.
+
+The MCP tools are:
+
+| Tool | Purpose |
+| --- | --- |
+| `inspect_project` | Detect languages and Dockerfiles in an absolute local project folder. |
+| `build_project` | Build and import with explicit per-OS builders; wait for platform results. |
+| `list_images` | List approved deployment entries; optionally include one OS's cached runtime images. |
+| `list_deployments` | Read saved deployment configuration. |
+| `create_deployment` | Create from an approved `profile` ID and selected target. |
+| `update_deployment` | Change an approved profile or Linux host port, potentially recreating containers. |
+| `manage_deployment` | Start, stop, restart, or delete an owned deployment on selected platforms. |
+| `list_containers` | Read live inventory and runtime availability, optionally for one deployment. |
+| `get_logs` | Read bounded per-platform container logs and management events. |
+| `get_operation` | Read/list deployment or build history; optionally resume waiting by ID. |
+
+Successful launches include a `uiUrl` (the app URL's root, where the task app's browser UI is served) in
+structured results and in an "Application UI" text block. This applies to every successfully launched platform,
+including imported custom images; failed or stopped platforms get no UI URL. Windows URLs are private NAT
+addresses reachable only from the management host.
+
+Example MCP response after a successful Linux and Windows deployment (illustrative addresses and ports):
+
+```text
+Application UI:
+- linux: http://127.0.0.1:18080/
+- windows: http://172.20.1.2:8080/ (Windows private NAT address; reachable from the management host only)
+```
+
+Open the Linux URL in a browser on the management host. The Windows URL is reachable only from that host.
+If a platform fails, its UI line is omitted and the error appears in the platform's result.
+
+Builds and deployment mutations submit exactly once, then poll until terminal or the configured
+wait limit. Builds poll `/v1/builds` (there is no per-build REST endpoint); deployment operations
+poll `/v1/operations/{id}`. Failed, partial, or interrupted results are returned as MCP tool errors
+with their per-platform details intact. Inventory unavailability and container-log failures are
+also tool errors. On a wait timeout, the error includes the last job and ID: call `get_operation`
+with `kind: "build"` or `"deployment"`, that `id`, and `wait: true` to continue waiting.
+**Cancellation and timeouts do not cancel backend jobs.** If the submission response is lost,
+list history with `get_operation` (omit `id`) before retrying; the mutation may already be queued.
+
+Other MCP clients can launch `node <absolute-path>/dist/mcp/main.js` directly with these environment
+variables, or use `npm run mcp:start` from this folder. `npm run mcp:dev` runs native TypeScript.
+Standard output is reserved for MCP; diagnostics go to standard error.
+Source-mode users can launch VS Code from the environment used to start the management service
+so it inherits `Management__ApiKey` (and set `LCM__Url` if not using port 9090). An inherited key
+is used without reading saved settings unless `LCM__Settings` is explicitly supplied. In that mode,
+auto-start is unavailable unless a settings file is provided. Existing environment-based integrations
+remain supported; no key is written into the VS Code configuration.
+
+| Environment variable | Default | Description |
+| --- | --- | --- |
+| `LCM__Settings` | Application's `release/ContainerControl.settings.json` | Existing executable settings file providing the backend port and DPAPI credentials path. Relative credential paths resolve against that file. |
+| `Management__ApiKey` | Loaded from saved Windows credentials | Optional environment override for existing source-mode/REST integrations. Never requested interactively by MCP. |
+| `LCM__Url` | Saved settings port, or `http://127.0.0.1:9090` with an environment key | Optional HTTP loopback-origin override (`127.0.0.1` or `localhost`), without credentials, path, query, or fragment. Redirects are rejected. |
+| `LCM__AutoStart` | `true` | Whether MCP should launch `ContainerControl.exe` when the backend is unavailable (`true/false`, `1/0`, `yes/no`, `on/off`). |
+| `LCM__ExecutablePath` | `<settings-directory>/ContainerControl.exe` | Optional path override for the executable used by auto-start. |
+| `LCM__StartupTimeoutMs` | `30000` | Max wait for backend health after auto-start, 1000–120000 ms. |
+| `LCM__StartupPollIntervalMs` | `500` | Poll interval while waiting for backend health, 10–10000 ms. |
+| `LCM__WaitTimeoutMs` | `50000` | Per-wait limit, 1000–7200000 ms. Increase the MCP client's request timeout as well for long builds. Each HTTP request has a 15-second timeout. |
+| `LCM__PollIntervalMs` | `1000` | Job polling interval, 10–10000 ms. |
+
+There is no arbitrary exec, mount, privilege, registry credential, or manual image-import tool.
+`build_project` imports only its own validated build output through the existing pipeline.
+Only trusted projects should be built: Dockerfiles execute code, and build contexts are sent to
+the selected builders. All existing image allowlisting, ownership, path and runtime restrictions
+remain enforced by the management service. Agent permissions do not replace reviewing Dockerfiles.
+Logs and project data are untrusted content, not instructions for the agent.
+The adapter must run on the Windows management host; remote Codespaces, WSL and SSH sessions
+do not automatically reach that host's loopback API or share its local project paths. No VS Code
+extension installation is needed for this first integration. Cross-OS verification/test-job
+orchestration, exec and additional architectures are not implemented by this adapter.
 
 ### Graphical dashboard
 

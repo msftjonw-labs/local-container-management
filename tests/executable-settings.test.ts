@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { credentials, executableSettings } from "../src/management/executable-settings.ts";
+import { loadSavedCredentials } from "../src/management/credentials.ts";
 
 test("executable settings resolve external paths relative to their file, independent of the working directory", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "executable-settings-"));
@@ -42,5 +43,36 @@ test("packaged credential import requires unique, strong, expected credential na
     [valid[0], { name: "TaskApi__Key", value: key, command: "untrusted" }]
   ]) {
     assert.equal(credentials.safeParse(input).success, false);
+  }
+});
+
+test("saved credentials use bounded non-interactive PowerShell and validate decrypted output", async () => {
+  const key = "test-key-with-at-least-32-characters";
+  const values = [{ name: "Management__ApiKey", value: key }, { name: "TaskApi__Key", value: key }];
+  const path = "C:\\data\\credentials with spaces.clixml";
+  const result = await loadSavedCredentials(path, { SystemRoot: "C:\\Windows" }, async (file, args, options) => {
+    assert.ok(file.endsWith("powershell.exe"));
+    assert.deepEqual(args.slice(0, 4), ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]);
+    assert.equal(args.includes(path), false);
+    assert.equal(options.env?.ContainerControl__Credentials, path);
+    assert.equal(options.shell, false);
+    assert.equal(options.windowsHide, true);
+    assert.equal(options.timeout, 15_000);
+    assert.equal(options.maxBuffer, 64 * 1024);
+    return { stdout: `\uFEFF${JSON.stringify(values)}` };
+  });
+  assert.deepEqual(result, values);
+});
+
+test("credential import never propagates decrypted secrets or child-process error output", async () => {
+  const secret = "sensitive-decrypted-output-must-not-be-in-errors";
+  await assert.rejects(loadSavedCredentials("credentials.clixml", {}, async () => {
+    throw new Error(secret);
+  }), (error: unknown) =>
+    error instanceof Error && error.message.includes("Cannot load saved credentials") && !error.message.includes(secret));
+  for (const stdout of [secret, JSON.stringify([{ name: secret, value: secret }])]) {
+    await assert.rejects(loadSavedCredentials("credentials.clixml", {}, async () => ({ stdout })),
+      (error: unknown) =>
+        error instanceof Error && error.message.includes("Saved credentials must contain") && !error.message.includes(secret));
   }
 });

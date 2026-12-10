@@ -1,0 +1,9 @@
+{
+  "servers": {
+    "lcm": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["${workspaceFolder}/dist/mcp/main.js"]
+    }
+  }
+}
