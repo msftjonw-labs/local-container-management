@@ -31,13 +31,13 @@ export async function loadMcpSettings(
     return { config: readMcpSettings(env) };
   }
   const path = env.LCM__Settings ??
-    fileURLToPath(new URL("../../release/ContainerControl.settings.json", import.meta.url));
+    fileURLToPath(new URL("../../release/LocalContainerManagement.settings.json", import.meta.url));
   let saved: Awaited<ReturnType<typeof executableSettings>>;
   try {
     saved = await executableSettings(path);
   } catch {
-    throw new Error("Cannot load LCM settings. Set LCM__Settings to the running ContainerControl.settings.json file. " +
-      "The default is release/ContainerControl.settings.json beside this application's source/dist folders.");
+    throw new Error("Cannot load LCM settings. Set LCM__Settings to the running LocalContainerManagement.settings.json file. " +
+      "The default is release/LocalContainerManagement.settings.json beside this application's source/dist folders.");
   }
   let key = env.Management__ApiKey;
   if (key === undefined) {
@@ -76,8 +76,8 @@ export async function launchElevated(path: string, settingsPath: string, run: Po
       windowsHide: true, timeout: 120_000
     });
   } catch {
-    throw new Error("Administrator consent was declined or ContainerControl.exe could not be elevated. " +
-      "Approve the UAC prompt, or start ContainerControl.exe as administrator.");
+    throw new Error("Administrator consent was declined or LocalContainerManagement.exe could not be elevated. " +
+      "Approve the UAC prompt, or start LocalContainerManagement.exe as administrator.");
   }
 }
 
@@ -124,16 +124,16 @@ async function ensureAvailable(
 ): Promise<void> {
   if (await autoStartRuntime.checkHealth(loaded.config.baseUrl)) return;
   if (!launch.autoStart) {
-    throw new Error("LCM backend is unavailable. Start ContainerControl.exe, or enable LCM__AutoStart.");
+    throw new Error("LCM backend is unavailable. Start LocalContainerManagement.exe, or enable LCM__AutoStart.");
   }
   if (!loaded.settingsPath) {
     throw new Error("LCM backend is unavailable and cannot be auto-started without settings. " +
-      "Set LCM__Settings to your ContainerControl.settings.json path or start the backend manually.");
+      "Set LCM__Settings to your LocalContainerManagement.settings.json path or start the backend manually.");
   }
   if (autoStartRuntime.platform !== "win32") {
-    throw new Error("LCM backend auto-start requires Windows because it launches ContainerControl.exe.");
+    throw new Error("LCM backend auto-start requires Windows because it launches LocalContainerManagement.exe.");
   }
-  const executablePath = win32.resolve(launch.executablePath ?? win32.join(win32.dirname(loaded.settingsPath), "ContainerControl.exe"));
+  const executablePath = win32.resolve(launch.executablePath ?? win32.join(win32.dirname(loaded.settingsPath), "LocalContainerManagement.exe"));
   await autoStartRuntime.startExecutable(executablePath, loaded.settingsPath);
   const start = Date.now();
   while (Date.now() - start < launch.startupTimeoutMs) {

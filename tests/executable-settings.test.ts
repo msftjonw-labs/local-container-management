@@ -9,7 +9,7 @@ import { loadSavedCredentials } from "../src/management/credentials.ts";
 test("executable settings resolve external paths relative to their file, independent of the working directory", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "executable-settings-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  const path = join(directory, "ContainerControl.settings.json");
+  const path = join(directory, "LocalContainerManagement.settings.json");
   await writeFile(path, JSON.stringify({
     port: 9091, configFile: "profiles.json", dataDirectory: "state", credentialsFile: "credentials.clixml"
   }));
@@ -56,7 +56,7 @@ test("saved credentials use bounded non-interactive PowerShell and validate decr
     assert.ok(file.endsWith("powershell.exe"));
     assert.deepEqual(args.slice(0, 4), ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]);
     assert.equal(args.includes(path), false);
-    assert.equal(options.env?.ContainerControl__Credentials, path);
+    assert.equal(options.env?.LocalContainerManagement__Credentials, path);
     assert.equal(options.shell, false);
     assert.equal(options.windowsHide, true);
     assert.equal(options.timeout, 15_000);

@@ -16,7 +16,7 @@ const fuse = "NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2";
 
 async function main() {
   if (process.platform !== "win32" || process.arch !== "x64") {
-    throw new Error("Build ContainerControl.exe on Windows x64.");
+    throw new Error("Build LocalContainerManagement.exe on Windows x64.");
   }
   const { build } = await import("esbuild");
   const { inject } = await import("postject");
@@ -26,7 +26,7 @@ async function main() {
   assert.equal(runtimeVersion.stdout.trim(), `v${version}`, "The pinned Node runtime must be installed with npm ci.");
   const output = join(root, "release");
   await mkdir(output, { recursive: true });
-  const work = await mkdtemp(join(tmpdir(), "container-control-build-"));
+  const work = await mkdtemp(join(tmpdir(), "local-container-management-build-"));
   try {
     const bundle = join(work, "management.cjs");
     const result = await build({
@@ -50,7 +50,7 @@ async function main() {
     await execute(runtime, ["--experimental-sea-config", seaConfig], {
       cwd: root, timeout: 120_000, maxBuffer: 2 * 1024 * 1024
     });
-    const candidate = join(work, "ContainerControl.exe");
+    const candidate = join(work, "LocalContainerManagement.exe");
     // Resource rewriting drops Node's now-invalid Authenticode signature.
     const base = NtExecutable.from(await readFile(runtime), { ignoreCert: true });
     base.newHeader.optionalHeader.subsystem = 2;
@@ -67,7 +67,7 @@ async function main() {
     resources.entries = resources.entries.filter((entry) => entry.type !== 24);
     resources.entries.push({
       type: 24, id: 1, lang: 1033, codepage: 65001,
-      bin: new TextEncoder().encode(await readFile(join(root, "scripts", "ContainerControl.manifest"), "utf8")).buffer
+      bin: new TextEncoder().encode(await readFile(join(root, "scripts", "LocalContainerManagement.manifest"), "utf8")).buffer
     });
     resources.outputResource(executable);
     const binary = Buffer.from(executable.generate());
@@ -85,20 +85,20 @@ async function main() {
       port: 9091,
       configFile: join(root, "management.config.json"),
       dataDirectory: join(root, "data", "management-dashboard"),
-      credentialsFile: join(root, "data", "management", "credentials.clixml")
+      credentialsFile: join(root, "data", "local-container-management", "credentials.clixml")
     };
-    const settingsPath = join(output, "ContainerControl.settings.json");
+    const settingsPath = join(output, "LocalContainerManagement.settings.json");
     try {
       await writeFile(settingsPath, JSON.stringify(settings, null, 2), { flag: "wx" });
     } catch (error) {
       if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
       console.info("Preserving existing external executable settings.");
     }
-    await writeFile(join(output, "ContainerControl.exe.tmp"), binary);
-    await rename(join(output, "ContainerControl.exe.tmp"), join(output, "ContainerControl.exe"));
+    await writeFile(join(output, "LocalContainerManagement.exe.tmp"), binary);
+    await rename(join(output, "LocalContainerManagement.exe.tmp"), join(output, "LocalContainerManagement.exe"));
     const sha256 = createHash("sha256").update(binary).digest("hex");
-    await writeFile(join(output, "ContainerControl.exe.sha256"), `${sha256}  ContainerControl.exe\n`);
-    console.info(`Built ${join(output, "ContainerControl.exe")} (${binary.length} bytes).`);
+    await writeFile(join(output, "LocalContainerManagement.exe.sha256"), `${sha256}  LocalContainerManagement.exe\n`);
+    console.info(`Built ${join(output, "LocalContainerManagement.exe")} (${binary.length} bytes).`);
     console.info("Embedded dashboard smoke-test and requireAdministrator manifest verification passed.");
     console.info("The executable is unsigned. Launching it requests Windows administrator consent.");
   } finally {

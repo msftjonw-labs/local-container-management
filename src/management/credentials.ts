@@ -15,7 +15,7 @@ export async function loadSavedCredentials(
   // DPAPI CLIXML credentials can only be decrypted by their Windows account.
   const script = [
     "$ErrorActionPreference = 'Stop'",
-    "$values = @(Import-Clixml -LiteralPath $env:ContainerControl__Credentials)",
+    "$values = @(Import-Clixml -LiteralPath $env:LocalContainerManagement__Credentials)",
     "$result = @($values | ForEach-Object {",
     "if ($_ -isnot [pscredential]) { throw 'Expected PSCredential entries.' }",
     "[pscustomobject]@{ name = $_.UserName; value = $_.GetNetworkCredential().Password }",
@@ -27,7 +27,7 @@ export async function loadSavedCredentials(
     const result = await run(join(env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
       ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], {
         shell: false, windowsHide: true, timeout: 15_000, maxBuffer: 64 * 1024,
-        encoding: "utf8", env: { ...env, ContainerControl__Credentials: path }
+        encoding: "utf8", env: { ...env, LocalContainerManagement__Credentials: path }
       });
     output = result.stdout;
   } catch {

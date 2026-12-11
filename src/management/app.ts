@@ -22,7 +22,7 @@ export async function startManagement(
     Management__Config: z.string().trim().min(1).default("management.config.json"),
     Management__Directory: z.string().trim().min(1).default("data/management")
   }).parse(env);
-  const sessions = new DashboardSessions(`ContainerControl${settings.Management__Port}`);
+  const sessions = new DashboardSessions(`LocalContainerManagement${settings.Management__Port}`);
   const events = new ManagementEvents();
   let lastActivity = Date.now();
   let activeRequests = 0;

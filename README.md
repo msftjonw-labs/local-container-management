@@ -41,11 +41,11 @@ Windows machine.
    npm.cmd run management:package
    ```
 
-   This creates `release\ContainerControl.exe` and its settings file. From the repository root,
+   This creates `release\LocalContainerManagement.exe` and its settings file. From the repository root,
    provision the DPAPI-protected management key if you do not already have a credentials file:
 
    ```powershell
-   $credentialPath = Join-Path (Get-Location) 'data\management\credentials.clixml'
+   $credentialPath = Join-Path (Get-Location) 'data\local-container-management\credentials.clixml'
    if (Test-Path -LiteralPath $credentialPath) {
      throw 'Credentials already exist. Preserve the file and update it deliberately if needed.'
    }
@@ -62,9 +62,9 @@ Windows machine.
    ```
 
    DPAPI credentials can only be decrypted by the same Windows account that created them. Keep
-   the repository folder in place unless you update `release\ContainerControl.settings.json`.
+   the repository folder in place unless you update `release\LocalContainerManagement.settings.json`.
 
-4. Launch `release\ContainerControl.exe` and approve its UAC prompt using that same account. The
+4. Launch `release\LocalContainerManagement.exe` and approve its UAC prompt using that same account. The
    dashboard opens at `http://127.0.0.1:9091/`. LCM shuts down its backend after 15 minutes without
    meaningful activity; running containers are not stopped.
 
@@ -79,13 +79,13 @@ Windows machine.
 2. Open this repository in desktop VS Code on the same Windows machine and account. The checked-in
    `.vscode/mcp.json` launches `dist/mcp/main.js`; ensure Node.js 24 is on VS Code's PATH.
 3. In the Command Palette, run **MCP: List Servers**, select `lcm`, and start/trust the server.
-   The first tool call starts `ContainerControl.exe` if needed and may show a UAC prompt. MCP reads
-   the port and DPAPI credentials from `release\ContainerControl.settings.json`; do not put the
+   The first tool call starts `LocalContainerManagement.exe` if needed and may show a UAC prompt. MCP reads
+   the port and DPAPI credentials from `release\LocalContainerManagement.settings.json`; do not put the
    management key in the MCP configuration.
 
 To use LCM from other workspaces, add an `lcm` stdio server to
 `%USERPROFILE%\.copilot\mcp-config.json`, using the absolute paths to `dist\mcp\main.js` and
-`release\ContainerControl.settings.json`.
+`release\LocalContainerManagement.settings.json`.
 
 ## 5. How to interact with the frontend UI
 
@@ -105,7 +105,7 @@ environment to override the default (valid range: 1,000-86,400,000 milliseconds)
 
 1. Install the Windows runtime prerequisites, build the executable, and create the DPAPI credentials
    file as described above.
-2. Launch `ContainerControl.exe`, approve UAC, and use the automatically opened dashboard to confirm
+2. Launch `LocalContainerManagement.exe`, approve UAC, and use the automatically opened dashboard to confirm
    that the local runtime is available.
 3. In VS Code, start the `lcm` MCP server. Ask the agent to inspect a local project and build/import
    it; ensure the appropriate BuildKit builder is configured for the target OS.

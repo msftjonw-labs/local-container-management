@@ -7,8 +7,8 @@ export function showStartupError(message: string): Promise<void> {
   return new Promise((resolve, reject) => {
     execFile(join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), [
       "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-      "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.Windows.Forms; [void][System.Windows.Forms.MessageBox]::Show($env:ContainerControl__Error, 'Local Container Management', 'OK', 'Error')"
-    ], { windowsHide: true, env: { ...process.env, ContainerControl__Error: message } }, (error) => {
+      "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.Windows.Forms; [void][System.Windows.Forms.MessageBox]::Show($env:LocalContainerManagement__Error, 'Local Container Management', 'OK', 'Error')"
+    ], { windowsHide: true, env: { ...process.env, LocalContainerManagement__Error: message } }, (error) => {
       if (error) reject(new Error("Cannot display the Local Container Management error dialog."));
       else resolve();
     });

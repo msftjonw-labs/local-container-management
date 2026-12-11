@@ -11,7 +11,7 @@ export class DashboardSessions {
   private readonly cookieName: string;
   private readonly clock: () => number;
 
-  constructor(cookieName = "ContainerControlSession", clock: () => number = Date.now) {
+  constructor(cookieName = "LocalContainerManagementSession", clock: () => number = Date.now) {
     if (!/^[A-Za-z0-9]+$/.test(cookieName)) throw new Error("Invalid session cookie name.");
     this.cookieName = cookieName;
     this.clock = clock;

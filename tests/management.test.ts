@@ -90,7 +90,7 @@ class FakeRuntime implements Runtime {
   }
   async logs(): Promise<string> {
     if (this.logsFailure) throw new ManagementError(404, "container_missing", "Container does not exist.");
-    return "Task API listening on port 8080.";
+    return "Demo application listening on port 8080.";
   }
 }
 
@@ -106,7 +106,7 @@ async function fixture(
   const runtime = new FakeRuntime();
   const service = new ManagementService(settings, store, runtime, undefined, undefined, builder);
   let now = Date.now();
-  const sessions = new DashboardSessions("ContainerControlTest", () => now);
+  const sessions = new DashboardSessions("LocalContainerManagementTest", () => now);
   const server = createManagementApi(service, apiKey, sessions, lifecycle, openBrowser, activity);
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -369,7 +369,7 @@ test("log snapshots include OS-specific management events and explicitly report 
   runtime.failWindows = true;
   await complete(await request("/v1/deployments", "POST", { id: "demo", profile: "demo", target: "both" }));
   const linux = await (await request("/v1/deployments/demo/logs?platform=linux")).json();
-  assert.match(linux.text, /Task API listening/);
+  assert.match(linux.text, /Demo application listening/);
   assert.ok(linux.management.some((entry: { message: string }) => entry.message === "create succeeded."));
   assert.ok(!linux.management.some((entry: { message: string }) => entry.message.includes("access_denied")));
   runtime.logsFailure = true;
@@ -567,7 +567,7 @@ test("expired and replaced launch links cannot sign in; sessions expire and do n
   const signedIn = await exchange(sessions.launchToken(), base);
   const cookie = signedIn.headers.get("set-cookie")!.split(";")[0]!;
   assert.equal((await fetch(`${base}/v1/profiles`, { headers: { Cookie: cookie } })).status, 200);
-  assert.equal(new DashboardSessions("ContainerControlTest").authenticated(cookie), false);
+  assert.equal(new DashboardSessions("LocalContainerManagementTest").authenticated(cookie), false);
   advanceTime(8 * 60 * 60_000);
   assert.equal((await fetch(`${base}/v1/profiles`, { headers: { Cookie: cookie } })).status, 401);
   // API-key clients remain usable without browser cookies or an Origin header.
@@ -576,7 +576,7 @@ test("expired and replaced launch links cannot sign in; sessions expire and do n
 
 test("dashboard sessions bound active sessions without evicting valid cookies and reclaim expired capacity", () => {
   let now = 0;
-  const sessions = new DashboardSessions("ContainerControlTest", () => now);
+  const sessions = new DashboardSessions("LocalContainerManagementTest", () => now);
   let cookie = "";
   for (let index = 0; index < 32; index++) cookie = sessions.exchange(sessions.launchToken());
   assert.throws(() => sessions.exchange(sessions.launchToken()), { code: "session_limit", status: 429 });

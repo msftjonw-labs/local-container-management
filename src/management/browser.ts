@@ -7,10 +7,10 @@ export function openDashboard(url: string): Promise<void> {
     const powershell = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
     execFile(powershell, [
       "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-      "$ErrorActionPreference = 'Stop'; Start-Process -FilePath $env:ContainerControl__LaunchUrl"
+      "$ErrorActionPreference = 'Stop'; Start-Process -FilePath $env:LocalContainerManagement__LaunchUrl"
     ], {
       windowsHide: true, timeout: 15_000, maxBuffer: 64 * 1024,
-      env: { ...process.env, ContainerControl__LaunchUrl: url }
+      env: { ...process.env, LocalContainerManagement__LaunchUrl: url }
     }, (error) => {
       // The child error can contain the launch URL; do not expose it in logs.
       if (error) reject(new Error("Windows could not open the default browser."));

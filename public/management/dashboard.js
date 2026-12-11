@@ -89,7 +89,7 @@ function pauseIfIdle() {
   clearTimeout(timer);
   clearTimeout(idleTimer);
   $("connection").textContent = "Idle / polling paused";
-  message("Dashboard polling is paused after 15 minutes of inactivity. The backend will shut down after its idle timeout; launch ContainerControl.exe again to reconnect.");
+  message("Dashboard polling is paused after 15 minutes of inactivity. The backend will shut down after its idle timeout; launch LocalContainerManagement.exe again to reconnect.");
   return true;
 }
 
@@ -133,7 +133,7 @@ async function sendHeartbeat() {
     if (current !== session || error.name === "AbortError") return;
     if (error instanceof TypeError) {
       disconnect();
-      message("The management backend is no longer available. Launch ContainerControl.exe to reconnect.", true);
+      message("The management backend is no longer available. Launch LocalContainerManagement.exe to reconnect.", true);
     } else {
       message(`Backend heartbeat failed: ${error.message}`, true);
     }

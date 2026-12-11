@@ -86,7 +86,7 @@ test("MCP settings require a secret and restrict requests to loopback origins", 
 test("MCP loads the backend port and saved credential automatically without key input", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "mcp-settings-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  const path = join(directory, "ContainerControl.settings.json");
+  const path = join(directory, "LocalContainerManagement.settings.json");
   await writeFile(path, JSON.stringify({
     port: 9091, configFile: "profiles.json", dataDirectory: "state", credentialsFile: "credentials.clixml"
   }));
@@ -137,7 +137,7 @@ test("MCP fails explicitly on missing settings and unavailable saved credentials
 });
 
 test("MCP auto-start launches the executable, then waits for health", async () => {
-  const loaded = { config: readMcpSettings({ Management__ApiKey: apiKey }), settingsPath: "C:\\LCM\\ContainerControl.settings.json" };
+  const loaded = { config: readMcpSettings({ Management__ApiKey: apiKey }), settingsPath: "C:\\LCM\\LocalContainerManagement.settings.json" };
   const checks: boolean[] = [false, false, true];
   const launches: { executablePath: string; settingsPath: string }[] = [];
   const start = createAutoStartHandler(loaded, {
@@ -149,13 +149,13 @@ test("MCP auto-start launches the executable, then waits for health", async () =
   });
   await Promise.all([start(), start()]);
   assert.deepEqual(launches, [{
-    executablePath: "C:\\LCM\\ContainerControl.exe", settingsPath: "C:\\LCM\\ContainerControl.settings.json"
+    executablePath: "C:\\LCM\\LocalContainerManagement.exe", settingsPath: "C:\\LCM\\LocalContainerManagement.settings.json"
   }]);
 });
 
 test("MCP auto-start requests UAC elevation with paths passed as environment values", async () => {
   const calls: { args: string[]; env: NodeJS.ProcessEnv }[] = [];
-  const executablePath = "C:\\Program Files\\LCM\\ContainerControl.exe";
+  const executablePath = "C:\\Program Files\\LCM\\LocalContainerManagement.exe";
   const settingsPath = "C:\\LCM Data\\settings $(calc).json";
   await launchElevated(executablePath, settingsPath, async (_file, args, options) => {
     calls.push({ args, env: options.env });
@@ -170,7 +170,7 @@ test("MCP auto-start requests UAC elevation with paths passed as environment val
 });
 
 test("MCP auto-start reports declined UAC consent without leaking process output", async () => {
-  await assert.rejects(launchElevated("C:\\LCM\\ContainerControl.exe", "C:\\LCM\\settings.json", async () => {
+  await assert.rejects(launchElevated("C:\\LCM\\LocalContainerManagement.exe", "C:\\LCM\\settings.json", async () => {
     throw new Error("The operation was canceled by the user.");
   }), (error: unknown) => error instanceof Error && /consent was declined/.test(error.message) &&
     !error.message.includes("canceled"));

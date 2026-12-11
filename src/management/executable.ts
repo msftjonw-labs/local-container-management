@@ -21,9 +21,9 @@ async function main(): Promise<void> {
     return;
   }
   if (!(args.length === 0 || (args.length === 2 && args[0] === "--settings" && args[1]))) {
-    throw new Error("Usage: ContainerControl.exe [--settings <external-settings.json>]");
+    throw new Error("Usage: LocalContainerManagement.exe [--settings <external-settings.json>]");
   }
-  const path = resolve(args[1] ?? join(dirname(process.execPath), "ContainerControl.settings.json"));
+  const path = resolve(args[1] ?? join(dirname(process.execPath), "LocalContainerManagement.settings.json"));
   const settings = await executableSettings(path);
   installDiagnostics(settings.dataDirectory);
   const values = await loadSavedCredentials(settings.credentialsFile);
