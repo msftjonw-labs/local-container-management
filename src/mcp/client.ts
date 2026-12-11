@@ -2,6 +2,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { operation, projectBuild } from "../management/models.ts";
 import type { Operation, ProjectBuild } from "../management/models.ts";
+import { buildApiVersion } from "../management/capabilities.ts";
 
 const settings = z.strictObject({
   baseUrl: z.string().default("http://127.0.0.1:9090").transform((value, context) => {
@@ -111,6 +112,14 @@ export class LcmClient {
     const build = builds.find((entry) => entry.id === id);
     if (!build) throw new LcmClientError("build_not_found", "Build does not exist or its history was cleared.");
     return build;
+  }
+
+  async requireBuildCapabilities(signal: AbortSignal): Promise<void> {
+    const backend = z.object({ buildApiVersion: z.number().int() }).safeParse(await this.request("/v1/backend", signal));
+    if (!backend.success || backend.data.buildApiVersion !== buildApiVersion) {
+      throw new LcmClientError("backend_upgrade_required",
+        "The running LCM backend does not support this MCP build API. Update and relaunch LocalContainerManagement.exe, then restart the LCM MCP connection to refresh its tool schema. Do not invent builder names or retry with guessed settings.");
+    }
   }
 
   async wait(kind: JobKind, initial: Operation | ProjectBuild, signal: AbortSignal): Promise<Operation | ProjectBuild> {

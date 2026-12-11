@@ -8,6 +8,7 @@ export const identifier = z.string().regex(/^[a-z][a-z0-9-]{0,39}$/);
 const port = z.number().int().min(1024).max(65535);
 const image = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._:/@-]{0,255}$/);
 const variable = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/);
+const builderName = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/);
 const runtimeProfile = z.strictObject({
   image,
   containerPort: z.number().int().min(1).max(65535).default(8080),
@@ -27,6 +28,7 @@ export const configuration = z.strictObject({
   commandTimeoutMs: z.number().int().min(1000).max(600_000).default(120_000),
   healthTimeoutMs: z.number().int().min(1000).max(120_000).default(30_000),
   buildTimeoutMs: z.number().int().min(1000).max(7_200_000).default(1_800_000),
+  builders: z.strictObject({ linux: builderName.optional(), windows: builderName.optional() }).default({}),
   profiles: z.record(identifier, z.strictObject({
     description: z.string().max(500).default(""),
     linux: runtimeProfile.extend({ hostPort: port.default(18080) }).optional(),
@@ -93,21 +95,25 @@ export const importedImage = z.strictObject({
 }).refine((value) => value.linux || value.windows, "An imported image must support a platform.");
 export type ImportedImage = z.infer<typeof importedImage>;
 const buildSettings = z.strictObject({
-  builder: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/),
-  dockerfile: z.string().trim().min(1).max(1024),
+  builder: builderName.optional(),
+  dockerfile: z.string().trim().min(1).max(1024).optional(),
+  dockerfileMode: z.enum(["auto", "existing", "generated"]).optional(),
   containerPort: z.number().int().min(1).max(65535).optional()
-});
-export const inspectProject = z.strictObject({ projectDirectory: z.string().trim().min(1).max(4096) });
-export const buildProject = inspectProject.extend({
-  id: identifier, target,
+}).refine((value) => value.dockerfileMode !== "generated" || value.dockerfile === undefined,
+  "Do not provide a Dockerfile path when dockerfileMode is generated.");
+export const inspectProject = z.strictObject({
+  projectDirectory: z.string().trim().min(1).max(4096),
+  target: target.optional(),
   linux: buildSettings.optional(), windows: buildSettings.optional()
 }).superRefine((value, context) => {
   for (const os of ["linux", "windows"] as const) {
-    if ((value.target === "both" || value.target === os) !== (value[os] !== undefined)) {
+    if (value.target && value.target !== "both" && value.target !== os && value[os] !== undefined) {
       context.addIssue({ code: "custom", message: `Provide ${os} build settings only when selected.` });
     }
   }
 });
+export type InspectProject = z.infer<typeof inspectProject>;
+export const buildProject = inspectProject.safeExtend({ id: identifier, target });
 export type BuildProject = z.infer<typeof buildProject>;
 export const projectBuild = z.strictObject({
   id: z.uuid(), imageId: identifier, projectDirectory: z.string(), target,

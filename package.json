@@ -1,6 +1,6 @@
 {
   "name": "local-container-management-mcp",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -19,7 +19,9 @@
     "prereqs:install": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/install-prerequisites.ps1 -Install"
   },
   "dependencies": {
+    "@balena/dockerignore": "^1.0.2",
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "dockerfile-ast": "^0.7.1",
     "proper-lockfile": "^4.1.2",
     "zod": "^4.6.7"
   },

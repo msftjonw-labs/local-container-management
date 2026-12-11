@@ -44,9 +44,11 @@ function reply(response: ServerResponse, value: unknown, status = 200): void {
   response.end(JSON.stringify(value));
 }
 
-async function fixture(t: TestContext, handler: (request: IncomingMessage, response: ServerResponse) => void) {
+async function fixture(t: TestContext, handler: (request: IncomingMessage, response: ServerResponse) => void,
+  backend: unknown = { version: "1.1.0", buildApiVersion: 1 }) {
   const http = createServer((request, response) => {
     assert.equal(request.headers["x-api-key"], apiKey);
+    if (request.url === "/v1/backend") { reply(response, backend); return; }
     handler(request, response);
   });
   http.listen(0, "127.0.0.1");
@@ -191,13 +193,13 @@ test("MCP auto-start fails explicitly when disabled, unsupported, or missing set
 test("MCP lists constrained tools and rejects invalid mutations before HTTP", async (t) => {
   const { client } = await fixture(t, () => assert.fail("Invalid tool inputs must not reach HTTP."));
   const { tools } = await client.listTools();
-  assert.equal(tools.length, 10);
+  assert.equal(tools.length, 11);
   assert.equal(tools.find((tool) => tool.name === "get_logs")?.annotations?.readOnlyHint, true);
   assert.equal(tools.find((tool) => tool.name === "manage_deployment")?.annotations?.destructiveHint, true);
   for (const [name, args] of [
     ["create_deployment", { id: "demo", target: "linux", custom: { image: "unapproved" } }],
     ["create_deployment", { id: "../escape", profile: "demo", target: "linux" }],
-    ["build_project", { ...buildInput, target: "both" }],
+    ["build_project", { ...buildInput, target: "windows" }],
     ["update_deployment", { id: "demo", target: "linux" }],
     ["get_logs", { id: "demo", platform: "linux", tail: 1001 }],
     ["get_operation", { kind: "build", wait: true }],
@@ -216,6 +218,7 @@ test("MCP maps read tools and approved images to the REST contract", async (t) =
   });
   for (const [name, args] of [
     ["inspect_project", { projectDirectory: buildInput.projectDirectory }],
+    ["get_build_environment", { target: "windows" }],
     ["list_images", { platform: "windows" }],
     ["list_deployments", {}],
     ["list_containers", {}],
@@ -228,7 +231,7 @@ test("MCP maps read tools and approved images to the REST contract", async (t) =
     assert.equal(result.isError, false, name);
   }
   assert.deepEqual(calls, [
-    "POST /v1/projects/inspect", "GET /v1/profiles", "GET /v1/images?platform=windows",
+    "POST /v1/projects/inspect", "GET /v1/build-environment?target=windows", "GET /v1/profiles", "GET /v1/images?platform=windows",
     "GET /v1/deployments", "GET /v1/containers?target=both",
     "GET /v1/deployments/demo/containers?target=windows",
     "GET /v1/deployments/demo/logs?platform=linux&tail=100", "GET /v1/builds", "GET /v1/operations"
@@ -306,6 +309,27 @@ test("MCP builds poll build history, not deployment operations, and return parti
   assert.deepEqual(result.structuredContent, { data: partial });
 });
 
+test("MCP builds accept both platforms without Dockerfiles or builder names", async (t) => {
+  const input = { id: "demo", projectDirectory: buildInput.projectDirectory, target: "both" };
+  const completed = {
+    ...build, input, target: "both", status: "succeeded",
+    results: ["linux", "windows"].map((platform) => ({ platform, status: "succeeded", stage: "ready" }))
+  };
+  let submitted: unknown;
+  const { client } = await fixture(t, (request, response) => {
+    assert.equal(request.url, "/v1/builds");
+    if (request.method === "POST") {
+      let body = "";
+      request.on("data", (chunk: Buffer) => { body += chunk.toString(); });
+      request.on("end", () => { submitted = JSON.parse(body); reply(response, completed, 202); });
+    } else reply(response, [completed]);
+  });
+  const result = await client.callTool({ name: "build_project", arguments: input });
+  assert.equal(result.isError, false);
+  assert.deepEqual(submitted, input);
+  assert.deepEqual(result.structuredContent, { data: completed });
+});
+
 test("MCP wait timeout retains the job and permits resuming without duplicate submission", async (t) => {
   let complete = false;
   let submissions = 0;
@@ -326,6 +350,39 @@ test("MCP wait timeout retains the job and permits resuming without duplicate su
   assert.equal(resumed.isError, false);
   assert.deepEqual(resumed.structuredContent, { data: terminalWithUi });
   assert.equal(submissions, 1);
+});
+
+test("new build tools identify stale backends before asking for builders or submitting work", async (t) => {
+  const { client } = await fixture(t, () => assert.fail("A stale backend must not receive a build or inspection."), { instanceId: jobId });
+  for (const [name, args] of [
+    ["get_build_environment", {}],
+    ["inspect_project", { projectDirectory: buildInput.projectDirectory }],
+    ["build_project", buildInput]
+  ] as const) {
+    const result = await client.callTool({ name, arguments: args });
+    assert.equal(result.isError, true);
+    const data = result.structuredContent;
+    assert.ok(data && typeof data === "object" && "data" in data);
+    const problem = data.data;
+    assert.ok(problem && typeof problem === "object" && "code" in problem);
+    assert.equal(problem.code, "backend_upgrade_required");
+  }
+});
+
+test("MCP preserves inspection modes and actionable blocked readiness instead of claiming success", async (t) => {
+  const input = { projectDirectory: buildInput.projectDirectory, target: "windows", windows: { dockerfileMode: "generated" } };
+  const blocked = { ready: false, plans: [{ platform: "windows", build: { name: "windows-team", available: true }, import: { available: false } }] };
+  let submitted: unknown;
+  const { client } = await fixture(t, (request, response) => {
+    assert.equal(request.url, "/v1/projects/inspect");
+    let body = "";
+    request.on("data", (chunk: Buffer) => { body += chunk.toString(); });
+    request.on("end", () => { submitted = JSON.parse(body); reply(response, blocked); });
+  });
+  const result = await client.callTool({ name: "inspect_project", arguments: input });
+  assert.equal(result.isError, true);
+  assert.deepEqual(submitted, input);
+  assert.deepEqual(result.structuredContent, { data: blocked });
 });
 
 test("successful launches expose UI URLs in text and structured results, but not failed platforms", async (t) => {

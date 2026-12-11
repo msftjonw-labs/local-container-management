@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { Agent, request as httpRequest } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -18,6 +18,7 @@ import { ManagementStore } from "../src/management/store.ts";
 import { DashboardSessions } from "../src/management/sessions.ts";
 import { ManagementEvents } from "../src/management/events.ts";
 import type { ProjectBuilder } from "../src/management/projects.ts";
+import { BuildKitProjects } from "../src/management/projects.ts";
 
 const apiKey = "management-test-secret-with-at-least-32-characters";
 const config = configuration.parse({
@@ -241,7 +242,7 @@ test("project builds persist partial imports, expose catalog images and deploy t
   const { request, completeBuild, complete, directory, store } = await fixture(t, config, undefined, undefined, builder);
   const settings = { builder: "configured", dockerfile: "Dockerfile" };
   const first = await completeBuild(await request("/v1/builds", "POST", {
-    id: "project", projectDirectory: directory, target: "both", linux: settings, windows: settings
+    id: "project", projectDirectory: directory, target: "both"
   }));
   assert.equal(first.status, "partial");
   assert.equal(first.results[1].error.code, "builder_unavailable");
@@ -267,6 +268,53 @@ test("project builds persist partial imports, expose catalog images and deploy t
   assert.equal((await (await request("/v1/builds")).json()).length, 0);
   assert.ok((await store.read()).catalog.project?.linux);
   assert.equal((await request("/v1/projects/inspect", "POST", { projectDirectory: "." })).status, 400);
+});
+
+test("build environment and inspection separate platform builder/import readiness and expose source plans without running builds", async (t) => {
+  const settings = configuration.parse({ wslcSession: "my-session", builders: { windows: "windows-team" } });
+  const commands: string[][] = [];
+  const builder = new BuildKitProjects(settings, async (command) => {
+    commands.push(command.args);
+    assert.deepEqual(command.args, ["buildx", "ls", "--format", "json", "--timeout", "5s"]);
+    return { stdout: [
+      { Name: "linux-team", Nodes: [{ Status: "running", Platforms: ["linux/amd64"] }] },
+      { Name: "windows-team", Nodes: [{ Status: "running", Platforms: ["windows/amd64"] }] }
+    ].map((entry) => JSON.stringify(entry)).join("\n"), stderr: "" };
+  });
+  const { request, fetch, base, runtime, directory, store } = await fixture(t, settings, undefined, undefined, builder);
+  runtime.list = async (platform) => {
+    if (platform === "linux") throw new ManagementError(502, "runtime_command_failed", "Configured WSLc session is unavailable.");
+    return [];
+  };
+  const response = await request("/v1/build-environment?target=both");
+  assert.equal(response.status, 200);
+  const environment = await response.json();
+  assert.equal(environment.buildApiVersion, 1);
+  assert.equal(environment.ready, false);
+  assert.equal(environment.configuration.builders.windows, "windows-team");
+  assert.equal(environment.configuration.linux.wslcSession, "my-session");
+  assert.equal(environment.platforms[0].build.name, "linux-team");
+  assert.equal(environment.platforms[0].build.available, true);
+  assert.equal(environment.platforms[0].import.available, false);
+  assert.equal(environment.platforms[1].ready, true);
+  assert.equal((await fetch(`${base}/v1/build-environment`)).status, 401);
+  assert.equal((await request("/v1/build-environment?target=invalid")).status, 400);
+  await writeFile(join(directory, "Cargo.toml"), "[package]\n");
+  await writeFile(join(directory, "Dockerfile.windows"), "FROM scratch\nCOPY artifacts/server.exe /app/\n");
+  const inspect = async (windows = {}) => (await request("/v1/projects/inspect", "POST", {
+    projectDirectory: directory, target: "windows", windows
+  })).json();
+  const existing = await inspect();
+  assert.equal(existing.ready, false);
+  assert.deepEqual(existing.plans[0].inputs.missing, ["artifacts/server.exe"]);
+  const generated = await inspect({ dockerfileMode: "generated" });
+  assert.equal(generated.ready, true);
+  assert.equal(generated.plans[0].strategy, "generated");
+  assert.equal(generated.plans[0].build.name, "windows-team");
+  assert.match(generated.plans[0].generatedDockerfile, /vcvars64.bat/);
+  assert.equal(generated.plans.length, 1);
+  assert.deepEqual((await store.read()).builds, []);
+  assert.ok(commands.every((args) => args[1] === "ls"));
 });
 
 test("imported Linux apps receive distinct available persisted ports while workers and Windows stay unpublished", async (t) => {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { configuration } from "../src/management/models.ts";
+import { configuration, ManagementError } from "../src/management/models.ts";
 import { CliRuntime, containerName } from "../src/management/runtime.ts";
 import type { Command, Runner } from "../src/management/runtime.ts";
 
@@ -18,6 +18,38 @@ const config = configuration.parse({
 
 test("configuration supports an empty profile catalog", () => {
   assert.deepEqual(configuration.parse({}).profiles, {});
+});
+
+test("runtime reachability uses the dedicated probe runner without enumerating containers", async () => {
+  const commands: Command[] = [];
+  const runtime = new CliRuntime(configuration.parse({ namespace: "owned", wslcSession: "my-linux-session" }),
+    async () => { throw new Error("The unbounded runtime runner must not handle probes."); },
+    {},
+    async (command) => {
+      commands.push(command);
+      return { stdout: "", stderr: "" };
+    });
+  await runtime.probe("linux");
+  await runtime.probe("windows");
+  assert.deepEqual(commands.map(({ executable, args }) => ({ executable, args })), [
+    { executable: "wslc", args: ["--session", "my-linux-session", "images", "--format", "json"] },
+    { executable: "nerdctl", args: ["--namespace", "owned", "images", "--format", "json"] }
+  ]);
+});
+
+test("runtime errors give safe platform/account/session guidance while retaining the actual failure code", async () => {
+  for (const code of ["runtime_not_found", "runtime_access_denied", "runtime_timeout", "runtime_command_failed"]) {
+    const runtime = new CliRuntime(configuration.parse({ wslcSession: "my-linux-session" }), async () => {
+      throw new ManagementError(502, code, `raw endpoint diagnostic ${secret}`);
+    });
+    await assert.rejects(runtime.list("linux", manager), (error: unknown) =>
+      error instanceof ManagementError && error.code === code &&
+      error.message.includes("my-linux-session") && error.message.includes("wsl --version") &&
+      error.message.includes("backend") && !error.message.includes(secret));
+    await assert.rejects(runtime.list("windows", manager), (error: unknown) =>
+      error instanceof ManagementError && error.code === code &&
+      error.message.includes("containerd") && error.message.includes("BuildKit") && !error.message.includes(secret));
+  }
 });
 
 function fixture(owned = true, settings = config) {

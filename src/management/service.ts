@@ -1,13 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:net";
 import { ManagementError, platforms, publicError } from "./models.ts";
-import type { Action, BuildProject, Configuration, CreateDeployment, Deployment, ImportedImage, Instance, Operation, Platform, ProjectBuild, Target, UpdateDeployment } from "./models.ts";
+import type { Action, BuildProject, Configuration, CreateDeployment, Deployment, ImportedImage, InspectProject, Instance, Operation, Platform, ProjectBuild, Target, UpdateDeployment } from "./models.ts";
 import { containerName } from "./runtime.ts";
 import type { ContainerView, Runtime } from "./runtime.ts";
 import { ManagementStore } from "./store.ts";
 import { ManagementEvents } from "./events.ts";
 import { inspectLocalProject } from "./projects.ts";
-import type { ProjectBuilder } from "./projects.ts";
+import type { BuilderEnvironment, ProjectBuilder } from "./projects.ts";
+import { buildApiVersion, buildFeatures, lcmVersion } from "./capabilities.ts";
 
 async function availableLinuxPort(reserved: ReadonlySet<number>): Promise<number> {
   for (let attempt = 0; attempt < 16; attempt++) {
@@ -37,13 +38,15 @@ export class ManagementService {
   private readonly onFatal: (error: unknown) => void;
   private readonly events: ManagementEvents;
   private readonly builder: ProjectBuilder | undefined;
+  private readonly configurationPath: string | undefined;
 
   constructor(
     config: Configuration,
     store: ManagementStore,
     runtime: Runtime,
     onFatal: (error: unknown) => void = (error) => console.error("Management persistence failed:", error),
-    events = new ManagementEvents(), builder?: ProjectBuilder
+    events = new ManagementEvents(), builder?: ProjectBuilder,
+    configurationPath?: string
   ) {
     this.config = config;
     this.store = store;
@@ -51,6 +54,7 @@ export class ManagementService {
     this.onFatal = onFatal;
     this.events = events;
     this.builder = builder;
+    this.configurationPath = configurationPath;
   }
 
   async profiles() {
@@ -97,6 +101,65 @@ export class ManagementService {
   }
 
   async builds(): Promise<ProjectBuild[]> { return (await this.store.read()).builds; }
+
+  async buildEnvironment(input: Pick<InspectProject, "target" | "linux" | "windows"> = {}) {
+    const saved = await this.store.read();
+    const [environment, runtimes] = await Promise.all([
+      this.builder?.environment ? this.builder.environment(input) : Promise.resolve<BuilderEnvironment>({
+        builders: [], selections: platforms(input.target ?? "both").map((platform) => ({
+          platform, source: "discovered", available: false,
+          error: { code: "build_discovery_unavailable", message: "This backend builder does not support environment discovery. Upgrade and restart LCM." }
+        }))
+      }),
+      Promise.all(platforms(input.target ?? "both").map(async (platform) => {
+        try {
+          if (this.runtime.probe) await this.runtime.probe(platform);
+          else await this.runtime.list(platform, saved.managerId);
+          return { platform, available: true };
+        } catch (error) {
+          const failure = publicError(error);
+          console.error(`Build environment runtime probe ${platform} failed (${failure.code}).`);
+          return { platform, available: false, error: failure };
+        }
+      }))
+    ]);
+    const entries = environment.selections.map((build) => {
+      const runtime = runtimes.find((entry) => entry.platform === build.platform)!;
+      return {
+        platform: build.platform, build,
+        import: { ...runtime, note: "Runtime inventory reachability is checked; image loading and validation are verified only during the actual build/import." },
+        ready: build.available && runtime.available
+      };
+    });
+    return {
+      version: lcmVersion, buildApiVersion, features: buildFeatures,
+      configuration: { path: this.configurationPath ?? null, builders: this.config.builders,
+        linux: { wslcSession: this.config.wslcSession ?? null }, windows: { namespace: this.config.namespace } },
+      builders: environment.builders, ...(environment.error ? { error: environment.error } : {}),
+      platforms: entries, ready: entries.every((entry) => entry.ready),
+      guidance: "Builder names are optional and selected by LCM. BuildKit compiles images; WSLc/nerdctl import and run them. Runtime availability does not imply builder availability. Inspection never proves a successful build."
+    };
+  }
+
+  async inspectProject(input: InspectProject) {
+    const inspected = await inspectLocalProject(input.projectDirectory);
+    const normalized = { ...input, projectDirectory: inspected.directory };
+    const environment = await this.buildEnvironment(input);
+    const plans = await Promise.all(platforms(input.target ?? "both").map(async (platform) => {
+      const readiness = environment.platforms.find((entry) => entry.platform === platform)!;
+      try {
+        if (!this.builder?.plan) throw new ManagementError(503, "build_planning_unavailable", "This backend builder cannot create build plans. Upgrade and restart LCM.");
+        const plan = await this.builder.plan(normalized, platform);
+        return { ...plan, build: readiness.build, import: readiness.import,
+          ready: readiness.ready && !plan.inputs.missing.length && !plan.inputs.unresolved.length };
+      } catch (error) {
+        const failure = publicError(error);
+        console.error(`Project inspection ${platform} failed (${failure.code}).`);
+        return { platform, build: readiness.build, import: readiness.import, ready: false, error: failure };
+      }
+    }));
+    return { ...inspected, environment, plans, ready: plans.every((plan) => plan.ready) };
+  }
 
   async build(input: BuildProject): Promise<ProjectBuild> {
     if (!this.accepting) throw new ManagementError(503, "service_unavailable", "The backend is stopping.");

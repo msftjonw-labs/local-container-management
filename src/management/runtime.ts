@@ -11,6 +11,23 @@ export interface Command {
   env?: NodeJS.ProcessEnv;
 }
 export type Runner = (command: Command) => Promise<{ stdout: string; stderr: string }>;
+
+function commandFailureMessage(command: Command, code: string): string {
+  const reason = code === "runtime_not_found" ? `${command.executable} was not found on the backend account's PATH.`
+    : code === "runtime_access_denied" ? `${command.executable} access was denied; check the backend account and required Windows/container permissions.`
+    : code === "runtime_timeout" ? `${command.executable} exceeded the configured command timeout.`
+    : code === "runtime_output_limit" ? `${command.executable} exceeded the bounded diagnostic output limit.`
+    : `${command.executable} could not complete the runtime request.`;
+  if (command.executable === "wslc") {
+    const index = command.args.indexOf("--session");
+    const session = index >= 0 ? command.args[index + 1] : undefined;
+    const selection = session && /^[a-z][a-z0-9-]{0,39}$/.test(session) ? ` The configured WSLc session is '${session}'; verify it exists and is reachable under the backend's Windows account.` : "";
+    return `${reason} Check WSL 2.9.3 or later (wsl --version), wslc installation/help (wslc --help), and WSL service/session connectivity.${selection} Re-run the same inventory under that account. BuildKit compilation is separate from WSLc image import and container execution.`;
+  }
+  if (command.executable === "nerdctl") return `${reason} Check nerdctl installation, the containerd service/named pipe, configured namespace and backend account permissions. A reachable container runtime does not establish BuildKit builder availability.`;
+  return `${reason} Check Docker CLI with Buildx, docker buildx ls, and connectivity to the configured builder endpoints. Builder endpoints and raw CLI output are not included because they may contain credentials.`;
+}
+
 export function commandRunner(timeout: number): Runner {
   return (command) => new Promise((resolve, reject) => {
     execFile(command.executable, command.args, {
@@ -27,10 +44,7 @@ export function commandRunner(timeout: number): Runner {
           : error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ? "runtime_output_limit"
           : "runtime_command_failed";
         console.error(`${command.executable} ${command.args.includes("run") ? "run" : "command"} failed (${code}).`);
-        reject(new ManagementError(502, code,
-          denied
-            ? `${command.executable} access was denied. Check the service account's runtime permissions and sandbox policy.`
-            : `${command.executable} failed. Check runtime availability, permissions, image availability, networking, and port conflicts.`));
+        reject(new ManagementError(502, code, commandFailureMessage(command, code)));
       } else {
         resolve({ stdout, stderr });
       }
@@ -65,6 +79,7 @@ export interface ContainerView {
   url?: string;
 }
 export interface Runtime {
+  probe?(platform: Platform): Promise<void>;
   images(platform: Platform): Promise<string[]>;
   validate(platform: Platform, instance: Instance): Promise<string | void>;
   list(platform: Platform, managerId: string): Promise<ContainerView[]>;
@@ -87,22 +102,34 @@ export class CliRuntime implements Runtime {
   private readonly config: Configuration;
   private readonly run: Runner;
   private readonly environment: NodeJS.ProcessEnv;
+  private readonly probeRun: Runner;
 
   constructor(
     config: Configuration,
     run: Runner,
-    environment: NodeJS.ProcessEnv = process.env
+    environment: NodeJS.ProcessEnv = process.env,
+    probeRun: Runner = run
   ) {
     this.config = config;
     this.run = run;
     this.environment = environment;
+    this.probeRun = probeRun;
   }
 
-  private command(platform: Platform, args: string[], env?: NodeJS.ProcessEnv) {
+  private async command(platform: Platform, args: string[], env?: NodeJS.ProcessEnv, run = this.run) {
     const prefix = platform === "windows"
       ? ["--namespace", this.config.namespace]
       : this.config.wslcSession ? ["--session", this.config.wslcSession] : [];
-    return this.run({ executable: platform === "linux" ? "wslc" : "nerdctl", args: [...prefix, ...args], env });
+    const command: Command = { executable: platform === "linux" ? "wslc" : "nerdctl", args: [...prefix, ...args], env };
+    try { return await run(command); }
+    catch (error) {
+      if (!(error instanceof ManagementError && error.code.startsWith("runtime_"))) throw error;
+      throw new ManagementError(error.status, error.code, commandFailureMessage(command, error.code));
+    }
+  }
+
+  async probe(platform: Platform): Promise<void> {
+    await this.command(platform, ["images", "--format", "json"], undefined, this.probeRun);
   }
 
   profile(platform: Platform, instance: Instance): RuntimeProfile {

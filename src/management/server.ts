@@ -3,11 +3,11 @@ import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
 import { buildProject, createDeployment, identifier, inspectProject, ManagementError, platform, publicError, target, targetRequest, updateDeployment } from "./models.ts";
-import { inspectLocalProject } from "./projects.ts";
 import type { Operation } from "./models.ts";
 import type { ManagementService } from "./service.ts";
 import { dashboardAsset } from "./assets.ts";
 import { DashboardSessions } from "./sessions.ts";
+import { buildApiVersion, buildFeatures, lcmVersion } from "./capabilities.ts";
 
 function json(response: ServerResponse, status: number, value: unknown): void {
   response.writeHead(status, { "Content-Type": status >= 400 ? "application/problem+json" : "application/json" });
@@ -172,7 +172,10 @@ export function createManagementApi(
       json(response, 202, { action, status: "accepted" });
     } else if (method === "GET" && path === "/v1/backend") {
       z.strictObject({}).parse(query);
-      json(response, 200, { instanceId });
+      json(response, 200, { instanceId, version: lcmVersion, buildApiVersion, features: buildFeatures });
+    } else if (method === "GET" && path === "/v1/build-environment") {
+      const input = z.strictObject({ target: target.default("both") }).parse(query);
+      json(response, 200, await service.buildEnvironment(input));
     } else if (method === "GET" && path === "/v1/session") {
       z.strictObject({}).parse(query);
       json(response, 200, { authenticated: true });
@@ -189,7 +192,7 @@ export function createManagementApi(
       json(response, 200, await service.profiles());
     } else if (method === "POST" && path === "/v1/projects/inspect") {
       z.strictObject({}).parse(query);
-      json(response, 200, await inspectLocalProject(inspectProject.parse(await body(request)).projectDirectory));
+      json(response, 200, await service.inspectProject(inspectProject.parse(await body(request))));
     } else if (method === "GET" && path === "/v1/builds") {
       z.strictObject({}).parse(query);
       json(response, 200, await service.builds());

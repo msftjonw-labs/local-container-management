@@ -56,11 +56,11 @@ export async function startManagement(
     const store = new ManagementStore(resolve(settings.Management__Directory));
     await store.initialize();
     const service = new ManagementService(config, store,
-      new CliRuntime(config, commandRunner(config.commandTimeoutMs)), (error) => {
+      new CliRuntime(config, commandRunner(config.commandTimeoutMs), process.env, commandRunner(5000)), (error) => {
         fatal = true;
         console.error("Management persistence failed; stopping:", error instanceof Error ? error.name : "unknown error");
         void shutdown().catch(fail);
-      }, events, new BuildKitProjects(config, commandRunner(config.buildTimeoutMs)));
+      }, events, new BuildKitProjects(config, commandRunner(config.buildTimeoutMs), commandRunner(10_000)), resolve(settings.Management__Config));
     const server = createManagementApi(service, settings.Management__ApiKey, sessions, (action) => {
       if (lifecyclePending || stopping) throw new ManagementError(409, "lifecycle_busy", "The backend is already stopping or restarting.");
       lifecyclePending = true;
