@@ -14,8 +14,6 @@ let refreshTask;
 let profiles = [];
 let profileSignature = "";
 let builds = [];
-let inspectedDirectory;
-let buildSubmitting = false;
 let deployments = [];
 let operations = [];
 let runtimes = [];
@@ -56,8 +54,6 @@ function disconnect() {
   profiles = [];
   profileSignature = "";
   builds = [];
-  inspectedDirectory = undefined;
-  buildSubmitting = false;
   deployments = [];
   operations = [];
   runtimes = [];
@@ -74,12 +70,7 @@ function disconnect() {
   $("connection").textContent = "Disconnected";
   $("editor").close();
   $("operation-history").close();
-  $("project-builder").close();
-  $("build-directory").value = "";
-  $("project-inspection").textContent = "Inspect a project before building.";
-  $("build-error").textContent = "";
-  configureBuild();
-  for (const id of ["runtimes", "containers", "deployments", "operations", "profiles", "image-selector", "builds"]) $(id).replaceChildren();
+  for (const id of ["runtimes", "containers", "deployments", "operations"]) $(id).replaceChildren();
   message("");
 }
 
@@ -191,22 +182,6 @@ function configureCreateImage() {
     : "Linux uses the configured default localhost port. Windows uses a private NAT address. Configured images use retained data volumes.";
 }
 
-function renderProfiles() {
-  const previous = $("image-selector").value;
-  $("image-selector").replaceChildren(...profiles.map((entry) => new Option(entry.id, entry.id)));
-  if (profiles.some((entry) => entry.id === previous)) $("image-selector").value = previous;
-  $("image-choice").hidden = profiles.length <= 1;
-  const selected = profiles.find((entry) => entry.id === $("image-selector").value);
-  if (!selected) {
-    $("profiles").replaceChildren(node("p", "No Container images are available.", "empty"));
-    return;
-  }
-  const card = node("article", undefined, "profile");
-  card.append(node("strong", selected.id), node("p", selected.description, "muted"));
-  for (const platform of selected.platforms) card.append(node("small", `${platform}: ${selected[platform].image}`));
-  $("profiles").replaceChildren(card);
-}
-
 function buildCard(build) {
   const card = node("article", undefined, "operation");
   const heading = node("div", undefined, "heading");
@@ -251,7 +226,7 @@ function render() {
   $("runtimes").replaceChildren(...runtimes.map((runtime) => {
     const card = node("article", undefined, `panel ${runtime.available ? "" : "unavailable"}`);
     const title = node("div", undefined, "heading");
-    title.append(node("h2", runtime.platform === "linux" ? "Linux / WSLc" : "Windows / nerdctl"), badge(runtime.available ? "available" : "unavailable"));
+    title.append(node("h2", runtime.platform === "linux" ? "Linux" : "Windows"), badge(runtime.available ? "available" : "unavailable"));
     card.append(title, node("p", runtime.available
       ? `${runtime.containers.length} containers / ${runtime.containers.filter((container) => container.running).length} running`
       : runtime.error?.message ?? "Runtime unavailable.", "muted"));
@@ -299,7 +274,6 @@ function render() {
     $("deployments").replaceChildren(...shownGroups.map((group) => deploymentCard(group.deployment, group.entries)));
     deploymentSignature = signature;
   }
-  $("builds").replaceChildren(...[...builds].reverse().slice(0, 5).map(buildCard));
   const history = [...operations.map((operation) => ({ operation, createdAt: operation.createdAt })),
     ...builds.map((build) => ({ build, createdAt: build.createdAt }))].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   $("operations").replaceChildren(...(history.length ? history.map((entry) => {
@@ -383,7 +357,6 @@ async function refresh() {
     if (signature !== profileSignature) {
       profiles = nextProfiles;
       profileSignature = signature;
-      renderProfiles();
       configureCreate();
     }
     render();
@@ -589,7 +562,6 @@ $("filter").addEventListener("change", render);
 $("state-filter").addEventListener("change", render);
 $("create-target").addEventListener("change", configureCreate);
 $("create-profile").addEventListener("change", configureCreateImage);
-$("image-selector").addEventListener("change", renderProfiles);
 $("show-history").addEventListener("click", () => $("operation-history").showModal());
 $("close-history").addEventListener("click", () => $("operation-history").close());
 $("clear-history").addEventListener("click", async () => {
@@ -607,77 +579,6 @@ $("clear-history").addEventListener("click", async () => {
   } finally { $("clear-history").disabled = false; }
 });
 
-function configureBuild() {
-  for (const platform of ["linux", "windows"]) {
-    const active = selectedPlatforms($("build-target").value).includes(platform);
-    $(`build-${platform}`).hidden = !active;
-    $(`build-${platform}`).disabled = !active;
-  }
-  $("submit-build").disabled = buildSubmitting || !inspectedDirectory || inspectedDirectory !== $("build-directory").value;
-}
-$("open-build").addEventListener("click", () => { configureBuild(); $("project-builder").showModal(); });
-$("close-build").addEventListener("click", () => $("project-builder").close());
-$("build-target").addEventListener("change", configureBuild);
-$("build-directory").addEventListener("input", () => {
-  inspectedDirectory = undefined;
-  $("project-inspection").textContent = "Folder changed. Inspect the project again before building.";
-  configureBuild();
-});
-$("inspect-project").addEventListener("click", async () => {
-  const current = session;
-  const directory = $("build-directory").value;
-  inspectedDirectory = undefined;
-  configureBuild();
-  $("inspect-project").disabled = true;
-  $("project-inspection").textContent = "Inspecting project...";
-  $("build-error").textContent = "";
-  try {
-    const result = await api("/v1/projects/inspect", "POST", { projectDirectory: directory });
-    if (current !== session || $("build-directory").value !== directory) return;
-    inspectedDirectory = result.directory;
-    $("build-directory").value = result.directory;
-    for (const platform of ["linux", "windows"]) $(`${platform}-dockerfile`).value = result.dockerfiles[platform] ?? "";
-    $("project-inspection").textContent = `Detected: ${result.languages.join(", ")}. Dockerfiles: Linux ${result.dockerfiles.linux ?? "missing"}; Windows ${result.dockerfiles.windows ?? "missing"}. Prepare any missing Dockerfiles with your IDE agent before building.`;
-  } catch (error) {
-    if (current === session && error.name !== "AbortError") $("build-error").textContent = `Inspection failed: ${error.message}`;
-  } finally { $("inspect-project").disabled = false; configureBuild(); }
-});
-$("build-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  if (buildSubmitting) return;
-  if (!inspectedDirectory || inspectedDirectory !== $("build-directory").value) {
-    $("build-error").textContent = "Inspect the current project folder before building.";
-    return;
-  }
-  if (!confirm("Build this trusted project? Dockerfile instructions will execute on the selected builders and the project context will be sent to them. Review .dockerignore to exclude secrets. Imported images will not start automatically.")) return;
-  const current = session;
-  buildSubmitting = true;
-  $("submit-build").disabled = true;
-  try {
-    const target = $("build-target").value;
-    const settings = {};
-    for (const platform of selectedPlatforms(target)) {
-      const port = $(`${platform}-build-port`).value;
-      settings[platform] = { builder: $(`${platform}-builder`).value.trim(), dockerfile: $(`${platform}-dockerfile`).value.trim(),
-        ...(port ? { containerPort: Number(port) } : {}) };
-    }
-    const result = await api("/v1/builds", "POST", {
-      id: $("build-name").value, projectDirectory: inspectedDirectory, target, ...settings
-    });
-    if (current !== session) return;
-    $("project-builder").close();
-    if (refreshTask) await refreshTask;
-    await refresh();
-    message(`Build ${result.id} accepted. Follow build/import stages in Container images or Operation history. Successful imports appear in both image selectors.`);
-  } catch (error) {
-    if (current === session && error.name !== "AbortError") {
-      $("build-error").textContent = error.message;
-      message(`Build request or refresh failed: ${error.message}. Check history before retrying.`, true);
-    }
-  } finally {
-    if (current === session) { buildSubmitting = false; configureBuild(); }
-  }
-});
 $("refresh").addEventListener("click", () => {
   void refresh().then(() => message("Inventory refreshed.")).catch((error) => {
     if (error.name !== "AbortError") message(`Refresh failed: ${error.message}`, true);

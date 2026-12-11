@@ -89,9 +89,9 @@ To use LCM from other workspaces, add an `lcm` stdio server to
 
 ## 5. How to interact with the frontend UI
 
-The browser dashboard shows runtime availability, containers, deployments, images, operation
-history, and logs. Use its project builder to inspect and build/import a local project, then choose
-an imported image to create a Linux, Windows, or combined deployment. Manage deployment lifecycle
+The browser dashboard shows runtime availability, containers, deployments, operation
+history, and logs. Use MCP tools to inspect and build/import a local project, then choose
+a configured or imported image in the dashboard to create a Linux, Windows, or combined deployment. Manage deployment lifecycle
 and open the application URLs from the dashboard or successful MCP results.
 
 The executable dashboard uses port `9091`; source-mode backend uses `9090` by default. Dashboard

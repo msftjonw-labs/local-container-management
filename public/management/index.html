@@ -9,7 +9,7 @@
 </head>
 <body>
   <header>
-    <a class="brand" href="/">Local Container Management<span>WSLc + nerdctl / containerd</span></a>
+    <a class="brand" href="/">Local Container Management</a>
     <div class="toolbar"><span id="connection">Disconnected</span><button id="show-history" class="secondary" aria-haspopup="dialog" aria-controls="operation-history" hidden>Operation history</button><button id="restart-backend" class="secondary" hidden>Restart backend</button><button id="stop-backend" class="secondary" hidden>Stop backend</button><button id="disconnect" class="secondary" hidden>Sign out</button></div>
   </header>
   <main>
@@ -30,7 +30,7 @@
       <section id="runtimes" class="runtime-grid" aria-label="Runtime status"></section>
       <section id="inventory" class="panel" aria-labelledby="inventory-title">
         <div class="heading"><h2 id="inventory-title">Container inventory</h2><div class="toolbar"><span id="deployment-count" class="muted"></span><label class="inline">Platform
-          <select id="filter"><option value="both">Both platforms</option><option value="linux">Linux / WSLc</option><option value="windows">Windows / nerdctl</option></select>
+          <select id="filter"><option value="both">Both platforms</option><option value="linux">Linux</option><option value="windows">Windows</option></select>
         </label><label class="inline">State
           <select id="state-filter"><option value="">All states</option></select>
         </label></div></div>
@@ -39,13 +39,6 @@
         <div id="deployments"></div>
         <div id="other-containers" hidden><h3>Other containers (read-only)</h3><div id="containers"></div></div>
         <p id="inventory-empty" class="empty" hidden></p>
-      </section>
-      <section id="image-list" class="panel" aria-labelledby="image-list-title">
-        <div class="heading"><h2 id="image-list-title">Container images</h2><button id="open-build" type="button" class="secondary" aria-haspopup="dialog" aria-controls="project-builder">Build and import project</button></div>
-        <p class="muted">Create deployments from configured or successfully imported images. When several entries are available, select one to see its details.</p>
-        <div id="image-choice" hidden><label for="image-selector">Container images</label><select id="image-selector"></select></div>
-        <div id="profiles"></div>
-        <div id="builds" aria-live="polite"></div>
       </section>
       <section class="panel">
         <h2>Create deployment</h2>
@@ -56,7 +49,7 @@
             <label for="create-target">Target</label>
             <select id="create-target"><option value="both">Linux + Windows</option><option value="linux">Linux only</option><option value="windows">Windows only</option></select>
             <label for="create-profile">Container images</label><select id="create-profile" required></select>
-            <p id="create-availability" class="muted" role="status" hidden>No listed entry supports this target. Choose another target or build/import compatible Container images.</p>
+            <p id="create-availability" class="muted" role="status" hidden>No listed entry supports this target. Choose another target or use MCP tools to build/import compatible images.</p>
             <p id="create-notes" class="muted">Linux uses the configured default localhost port. Windows uses a private NAT address. Configured images use retained data volumes.</p>
             <button id="create-submit" type="submit">Create deployment</button>
           </fieldset>
@@ -79,32 +72,6 @@
         <label for="edit-port">Linux host port (optional)</label><input id="edit-port" type="number" min="1024" max="65535" placeholder="Keep existing / image list default">
         <p id="edit-error" role="alert"></p>
         <div class="toolbar"><button id="save-edit" type="submit">Apply update</button><button id="cancel-edit" type="button" class="secondary">Cancel</button></div>
-      </form>
-    </dialog>
-    <dialog id="project-builder" aria-labelledby="build-title">
-      <form id="build-form">
-        <h2 id="build-title">Build and import project</h2>
-        <p class="muted">Choose a trusted project folder on this Windows computer. Inspection detects TypeScript/Node.js, Rust, and Dockerfiles; other languages work with suitable Dockerfiles. Ask your IDE agent to prepare each OS-specific Dockerfile and .dockerignore. Files required by the app should be copied into its image by the Dockerfile. This wizard does not call an AI model or generate application code.</p>
-        <label for="build-directory">Local project folder</label><input id="build-directory" required placeholder="C:\Projects\my-app">
-        <button id="inspect-project" type="button" class="secondary">Inspect project</button>
-        <p id="project-inspection" class="muted" role="status">Inspect a project before building.</p>
-        <label for="build-name">Container images name (Required)</label><input id="build-name" required pattern="[a-z][a-z0-9\-]{0,39}" maxlength="40" placeholder="my-app-v1">
-        <label for="build-target">Target</label><select id="build-target"><option value="both">Linux + Windows</option><option value="linux">Linux only</option><option value="windows">Windows only</option></select>
-        <fieldset id="build-linux">
-          <legend>Linux build</legend>
-          <label for="linux-builder">Configured BuildKit builder name</label><input id="linux-builder" required maxlength="128" placeholder="my-linux-builder">
-          <label for="linux-dockerfile">Dockerfile path relative to project</label><input id="linux-dockerfile" required placeholder="Dockerfile.linux">
-          <label for="linux-build-port">Application TCP port (optional)</label><input id="linux-build-port" type="number" min="1" max="65535">
-        </fieldset>
-        <fieldset id="build-windows">
-          <legend>Windows build</legend>
-          <label for="windows-builder">Configured BuildKit builder name</label><input id="windows-builder" required maxlength="128" placeholder="my-windows-builder">
-          <label for="windows-dockerfile">Dockerfile path relative to project</label><input id="windows-dockerfile" required placeholder="Dockerfile.windows">
-          <label for="windows-build-port">Application TCP port (optional, private NAT)</label><input id="windows-build-port" type="number" min="1" max="65535">
-        </fieldset>
-        <p class="muted">Builders must already exist and support the selected OS/amd64 and Docker archive export. Windows BuildKit support depends on the configured Windows builder. Builds execute project instructions and send the context to that builder: review Dockerfiles and .dockerignore, and exclude secrets. The app does not install or switch builders. Imports go to the configured WSLc session or nerdctl namespace and do not start containers.</p>
-        <p id="build-error" role="alert"></p>
-        <div class="toolbar"><button id="submit-build" type="submit" disabled>Build and import</button><button id="close-build" type="button" class="secondary">Close</button></div>
       </form>
     </dialog>
   </main>
