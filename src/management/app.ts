@@ -18,13 +18,29 @@ export async function startManagement(
   const settings = z.object({
     Management__ApiKey: z.string().refine((value) => value.trim().length >= 32, "Use a management API key of at least 32 non-blank characters."),
     Management__Port: z.coerce.number().int().min(1024).max(65535).default(9090),
+    Management__IdleTimeoutMs: z.coerce.number().int().min(1000).max(86_400_000).default(15 * 60_000),
     Management__Config: z.string().trim().min(1).default("management.config.json"),
     Management__Directory: z.string().trim().min(1).default("data/management")
   }).parse(env);
   const sessions = new DashboardSessions(`ContainerControl${settings.Management__Port}`);
   const events = new ManagementEvents();
+  let lastActivity = Date.now();
+  let activeRequests = 0;
+  const activity = {
+    touch: () => { lastActivity = Date.now(); },
+    beginRequest: () => {
+      activeRequests++;
+      let completed = false;
+      return () => {
+        if (completed) return;
+        completed = true;
+        activeRequests--;
+      };
+    }
+  };
   const launch = async () => {
     if (!openDashboard) throw new ManagementError(503, "browser_unavailable", "Browser launch is unavailable.");
+    activity.touch();
     await openDashboard(`http://127.0.0.1:${settings.Management__Port}/#launch=${sessions.launchToken()}`);
   };
   let fatal = false;
@@ -33,6 +49,8 @@ export async function startManagement(
   let stopping: Promise<void> | undefined;
   let lifecyclePending = false;
   let transition: Promise<void> | undefined;
+  let idleTimer: NodeJS.Timeout | undefined;
+  let idleCheckRunning = false;
   async function start(): Promise<void> {
     const config = configuration.parse(JSON.parse(await readFile(resolve(settings.Management__Config), "utf8")));
     const store = new ManagementStore(resolve(settings.Management__Directory));
@@ -53,6 +71,7 @@ export async function startManagement(
             await start();
             lifecyclePending = false;
           } else if (action === "stop") {
+            clearIdleTimer();
             consoleInput?.close();
           }
         })().catch((error: unknown) => {
@@ -61,7 +80,7 @@ export async function startManagement(
           consoleInput?.close();
         });
       };
-    }, openDashboard ? launch : undefined);
+    }, openDashboard ? launch : undefined, activity);
     try {
       await new Promise<void>((resolve, reject) => {
         server.once("error", reject);
@@ -79,12 +98,14 @@ export async function startManagement(
       void shutdown().catch(fail);
     });
     running = { server, service, store };
+    activity.touch();
     console.info(`Container management API listening at http://127.0.0.1:${settings.Management__Port}.`);
   }
   async function stopRunning(): Promise<void> {
     const current = running;
     if (!current) return;
     running = undefined;
+    current.service.stopAccepting();
     await new Promise<void>((resolve, reject) => {
       current.server.close((error) => error ? reject(error) : resolve());
       current.server.closeIdleConnections();
@@ -92,7 +113,28 @@ export async function startManagement(
     await current.service.close();
     await current.store.close();
   }
+  function clearIdleTimer(): void {
+    if (idleTimer) clearInterval(idleTimer);
+    idleTimer = undefined;
+  }
+  async function checkIdle(): Promise<void> {
+    if (idleCheckRunning) return;
+    idleCheckRunning = true;
+    try {
+      const current = running;
+      if (!current || stopping || lifecyclePending ||
+          Date.now() - lastActivity < settings.Management__IdleTimeoutMs || activeRequests > 0) return;
+      if (await current.service.hasActiveWork()) return;
+      if (current !== running || stopping || lifecyclePending ||
+          Date.now() - lastActivity < settings.Management__IdleTimeoutMs || activeRequests > 0) return;
+      console.info(`No management activity for ${settings.Management__IdleTimeoutMs} ms; shutting down.`);
+      await shutdown();
+    } finally {
+      idleCheckRunning = false;
+    }
+  }
   function shutdown(): Promise<void> {
+    clearIdleTimer();
     stopping ??= (async () => {
       consoleInput?.close();
       await transition;
@@ -106,6 +148,13 @@ export async function startManagement(
     process.exitCode = 1;
   }
   await start();
+  idleTimer = setInterval(() => {
+    void checkIdle().catch((error: unknown) => {
+      fatal = true;
+      fail(error);
+      void shutdown().catch(fail);
+    });
+  }, Math.min(15_000, Math.max(100, Math.floor(settings.Management__IdleTimeoutMs / 4))));
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
     process.on(signal, () => { void shutdown().catch(fail); });
   }

@@ -95,7 +95,7 @@ test("MCP loads the backend port and saved credential automatically without key 
     loads++;
     assert.equal(credentialPath, join(directory, "credentials.clixml"));
     return credentials.parse([
-      { name: "Management__ApiKey", value: apiKey }, { name: "TaskApi__Key", value: "different-task-application-key-at-least-32-characters" }
+      { name: "Management__ApiKey", value: apiKey }, { name: "ExampleApp__Key", value: "example-application-key" }
     ]);
   };
   const settings = await loadMcpSettings({ LCM__Settings: path }, loadCredentials);

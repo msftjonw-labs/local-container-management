@@ -14,6 +14,11 @@ function json(response: ServerResponse, status: number, value: unknown): void {
   response.end(JSON.stringify(value));
 }
 
+interface ActivityHooks {
+  touch(): void;
+  beginRequest(): () => void;
+}
+
 async function body(request: IncomingMessage): Promise<unknown> {
   if (request.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
     throw new ManagementError(415, "unsupported_media_type", "Content-Type must be application/json.");
@@ -40,12 +45,22 @@ async function body(request: IncomingMessage): Promise<unknown> {
 export function createManagementApi(
   service: ManagementService, apiKey: string, sessions = new DashboardSessions(),
   lifecycle?: (action: "restart" | "stop") => () => void,
-  openBrowser?: () => Promise<void>
+  openBrowser?: () => Promise<void>,
+  activity: ActivityHooks = { touch: () => undefined, beginRequest: () => () => undefined }
 ) {
   if (apiKey.trim().length < 32) throw new Error("Management API key must have at least 32 non-blank characters.");
   const expectedKey = createHash("sha256").update(apiKey).digest();
   const instanceId = randomUUID();
   return createServer({ requestTimeout: 15_000, headersTimeout: 10_000 }, (request, response) => {
+    const endRequest = activity.beginRequest();
+    let requestEnded = false;
+    const finishRequest = () => {
+      if (requestEnded) return;
+      requestEnded = true;
+      endRequest();
+    };
+    response.once("finish", finishRequest);
+    response.once("close", finishRequest);
     response.setHeader("Cache-Control", "no-store");
     response.setHeader("X-Content-Type-Options", "nosniff");
     void handle(request, response).catch((error: unknown) => {
@@ -57,7 +72,7 @@ export function createManagementApi(
         console.error(`Management request failed (${problem.code}).`);
         json(response, status, { status, code: problem.code, title: problem.message });
       }
-    });
+    }).finally(finishRequest);
   });
 
   function accepted(response: ServerResponse, operation: Operation): void {
@@ -112,6 +127,7 @@ export function createManagementApi(
       z.strictObject({}).parse(Object.fromEntries(url.searchParams));
       const input = z.strictObject({ launchToken: z.string().regex(/^[a-f0-9]{64}$/) }).parse(await body(request));
       response.setHeader("Set-Cookie", sessions.exchange(input.launchToken));
+      activity.touch();
       json(response, 200, { authenticated: true });
       return;
     }
@@ -127,11 +143,20 @@ export function createManagementApi(
       }
       if (method !== "GET" && method !== "HEAD") requireOrigin();
     }
+    const heartbeat = method === "POST" && path === "/v1/heartbeat";
+    if (!heartbeat && (key || path === "/v1/session" || (method !== "GET" && method !== "HEAD"))) {
+      activity.touch();
+    }
     const query = Object.fromEntries(url.searchParams);
     if ([...url.searchParams.keys()].some((key) => url.searchParams.getAll(key).length > 1)) {
       throw new ManagementError(400, "duplicate_parameter", "Query parameters must not be repeated.");
     }
-    if (method === "POST" && path === "/v1/browser") {
+    if (heartbeat) {
+      z.strictObject({}).parse(query);
+      const input = z.strictObject({ active: z.boolean() }).parse(await body(request));
+      if (input.active) activity.touch();
+      json(response, 200, { received: true });
+    } else if (method === "POST" && path === "/v1/browser") {
       if (!key) throw new ManagementError(403, "api_key_required", "Reopening the browser requires the management API key.");
       z.strictObject({}).parse(query);
       if (!openBrowser) throw new ManagementError(503, "browser_unavailable", "Browser launch is unavailable.");

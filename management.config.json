@@ -3,26 +3,5 @@
   "wslcSession": "wslc-cli-jonw",
   "commandTimeoutMs": 120000,
   "healthTimeoutMs": 30000,
-  "profiles": {
-    "task-api": {
-      "description": "Node.js task API with a separate persistent data volume per platform.",
-      "linux": {
-        "image": "cross-platform-app-linux:local",
-        "hostPort": 18080,
-        "containerPort": 8080,
-        "healthPath": "/healthz",
-        "environment": {
-          "Api__Key": "TaskApi__Key"
-        }
-      },
-      "windows": {
-        "image": "cross-platform-app-windows:local",
-        "containerPort": 8080,
-        "healthPath": "/healthz",
-        "environment": {
-          "Api__Key": "TaskApi__Key"
-        }
-      }
-    }
-  }
+  "profiles": {}
 }

@@ -30,6 +30,7 @@ async function availableLinuxPort(reserved: ReadonlySet<number>): Promise<number
 export class ManagementService {
   private queue: Promise<void> = Promise.resolve();
   private accepting = true;
+  private failed = false;
   readonly config: Configuration;
   private readonly store: ManagementStore;
   private readonly runtime: Runtime;
@@ -119,12 +120,16 @@ export class ManagementService {
       return next;
     });
     const task = this.queue.then(() => this.executeBuild(build));
-    this.queue = task.catch((error: unknown) => { this.accepting = false; this.onFatal(error); });
+    this.queue = task.catch((error: unknown) => {
+      this.accepting = false;
+      this.failed = true;
+      this.onFatal(error);
+    });
     return build;
   }
 
   private async executeBuild(build: ProjectBuild): Promise<void> {
-    if (!this.accepting) return;
+    if (this.failed) return;
     await this.store.change((state) => {
       const saved = state.builds.find((entry) => entry.id === build.id);
       if (!saved) throw new Error("Queued project build is missing.");
@@ -270,6 +275,7 @@ export class ManagementService {
     const task = this.queue.then(() => this.execute(operation.id));
     this.queue = task.catch((error: unknown) => {
       this.accepting = false;
+      this.failed = true;
       this.onFatal(error);
     });
     return operation;
@@ -277,7 +283,7 @@ export class ManagementService {
 
   private async execute(operationId: string): Promise<void> {
     // A prior persistence failure must stop subsequent queued runtime mutations.
-    if (!this.accepting) return;
+    if (this.failed) return;
     await this.store.change((state) => {
       const operation = state.operations.find((entry) => entry.id === operationId);
       if (!operation) throw new Error("Queued operation is missing.");
@@ -415,9 +421,19 @@ export class ManagementService {
     return { platform, text, management: this.events.forDeployment(id, platform, tail), ...(containerError ? { containerError } : {}) };
   }
 
+  async hasActiveWork(): Promise<boolean> {
+    const saved = await this.store.read();
+    return saved.operations.some((entry) => ["queued", "running"].includes(entry.status)) ||
+      saved.builds.some((entry) => ["queued", "running"].includes(entry.status));
+  }
+
+  stopAccepting(): void {
+    this.accepting = false;
+  }
+
   async close(): Promise<void> {
     // Drain already accepted work before closing the durable store.
+    this.stopAccepting();
     await this.queue;
-    this.accepting = false;
   }
 }

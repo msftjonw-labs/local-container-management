@@ -31,8 +31,8 @@ export const configuration = z.strictObject({
     description: z.string().max(500).default(""),
     linux: runtimeProfile.extend({ hostPort: port.default(18080) }).optional(),
     windows: runtimeProfile.optional()
-  }).refine((value) => value.linux || value.windows, "A profile must support at least one platform."))
-}).refine((value) => Object.keys(value.profiles).length > 0, "At least one configured Container images entry is required.");
+  }).refine((value) => value.linux || value.windows, "A profile must support at least one platform.")).default({})
+});
 export type Configuration = z.infer<typeof configuration>;
 export type RuntimeProfile = z.infer<typeof runtimeProfile>;
 

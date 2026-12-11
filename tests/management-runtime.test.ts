@@ -16,6 +16,10 @@ const config = configuration.parse({
   }
 });
 
+test("configuration supports an empty profile catalog", () => {
+  assert.deepEqual(configuration.parse({}).profiles, {});
+});
+
 function fixture(owned = true, settings = config) {
   const commands: Command[] = [];
   let exists = false;
@@ -156,7 +160,7 @@ test("local image listing handles runtime formats and removes untagged and dupli
   }
 });
 
-test("generic images are pulled and validated before creation, pinned, and run without task-app assumptions", async () => {
+test("generic images are pulled and validated before creation, pinned, and run without profile assumptions", async () => {
   const digest = `sha256:${"a".repeat(64)}`;
   const commands: Command[] = [];
   const settings = configuration.parse({ ...config, wslcSession: "selected-session" });

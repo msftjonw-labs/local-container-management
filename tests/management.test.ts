@@ -97,7 +97,8 @@ class FakeRuntime implements Runtime {
 async function fixture(
   t: TestContext, settings: Configuration = config,
   lifecycle?: (action: "restart" | "stop") => () => void,
-  openBrowser?: () => Promise<void>, builder?: ProjectBuilder
+  openBrowser?: () => Promise<void>, builder?: ProjectBuilder,
+  activity?: { touch(): void; beginRequest(): () => void }
 ) {
   const directory = await mkdtemp(join(tmpdir(), "management-api-"));
   const store = new ManagementStore(directory);
@@ -106,7 +107,7 @@ async function fixture(
   const service = new ManagementService(settings, store, runtime, undefined, undefined, builder);
   let now = Date.now();
   const sessions = new DashboardSessions("ContainerControlTest", () => now);
-  const server = createManagementApi(service, apiKey, sessions, lifecycle, openBrowser);
+  const server = createManagementApi(service, apiKey, sessions, lifecycle, openBrowser, activity);
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   const address = server.address();
@@ -227,7 +228,7 @@ test("clearing history persists deletion of completed records but retains active
   } finally { release(); }
 });
 
-test("project builds persist partial imports, expose catalog images and deploy them without task-app assumptions", async (t) => {
+test("project builds persist partial imports, expose catalog images and deploy them without profile assumptions", async (t) => {
   let failWindows = true;
   const builder: ProjectBuilder = { async build(input, platform, progress) {
     await progress("building");
@@ -320,6 +321,47 @@ test("backend controls require authentication and same-origin intent and run onl
   assert.equal(result.status, 202);
   assert.deepEqual(await result.json(), { action: "restart", status: "accepted" });
   assert.deepEqual(actions, ["restart"]);
+});
+
+test("dashboard heartbeats only refresh activity after user input; MCP requests count as activity", async (t) => {
+  let activityCount = 0;
+  const { base, fetch, sessions } = await fixture(t, config, undefined, undefined, undefined, {
+    touch: () => { activityCount++; },
+    beginRequest: () => () => undefined
+  });
+  const signedIn = await fetch(`${base}/v1/session`, {
+    method: "POST", headers: { Origin: base, "Content-Type": "application/json" },
+    body: JSON.stringify({ launchToken: sessions.launchToken() })
+  });
+  const cookie = signedIn.headers.get("set-cookie")!.split(";")[0]!;
+  const sessionHeaders = { Cookie: cookie, Origin: base, "Content-Type": "application/json" };
+  assert.equal(activityCount, 1);
+  assert.equal((await fetch(`${base}/v1/heartbeat`, {
+    method: "POST", headers: sessionHeaders, body: JSON.stringify({ active: false })
+  })).status, 200);
+  assert.equal(activityCount, 1);
+  assert.equal((await fetch(`${base}/v1/heartbeat`, {
+    method: "POST", headers: sessionHeaders, body: JSON.stringify({ active: true })
+  })).status, 200);
+  assert.equal(activityCount, 2);
+  assert.equal((await fetch(`${base}/v1/containers`, { headers: { "X-Api-Key": apiKey } })).status, 200);
+  assert.equal(activityCount, 3);
+  assert.equal((await fetch(`${base}/v1/containers`, { headers: { Cookie: cookie } })).status, 200);
+  assert.equal(activityCount, 3);
+});
+
+test("idle shutdown remains blocked while a deployment operation is queued or running", async (t) => {
+  const { service, runtime, request, complete } = await fixture(t);
+  let release!: () => void;
+  runtime.gate = new Promise<void>((resolve) => { release = resolve; });
+  const response = await request("/v1/deployments", "POST", { id: "busy", profile: "demo", target: "linux" });
+  assert.equal(response.status, 202);
+  assert.equal(await service.hasActiveWork(), true);
+  service.stopAccepting();
+  assert.equal((await request("/v1/deployments", "POST", { id: "rejected", profile: "demo", target: "linux" })).status, 503);
+  release();
+  await complete(response);
+  assert.equal(await service.hasActiveWork(), false);
 });
 
 test("log snapshots include OS-specific management events and explicitly report container-log failures", async (t) => {

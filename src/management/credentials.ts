@@ -37,6 +37,6 @@ export async function loadSavedCredentials(
   try {
     return credentials.parse(JSON.parse(output.replace(/^\uFEFF/, "")));
   } catch {
-    throw new Error("Saved credentials must contain one valid Management__ApiKey and one valid TaskApi__Key.");
+    throw new Error("Saved credentials must include a valid Management__ApiKey and valid environment-variable entries.");
   }
 }

@@ -20,8 +20,22 @@ export async function executableSettings(path: string) {
   };
 }
 
+const reservedCredentialNames = new Set([
+  "APPDATA", "COMSPEC", "CONTAINERCONTROL__CREDENTIALS", "HOMEDRIVE", "HOMEPATH",
+  "LOCALAPPDATA", "MANAGEMENT__CONFIG", "MANAGEMENT__DIRECTORY", "MANAGEMENT__IDLETIMEOUTMS", "MANAGEMENT__PORT",
+  "NODE_OPTIONS", "NODE_PATH", "PATH", "PATHEXT", "PROGRAMDATA", "SYSTEMROOT", "TEMP",
+  "TMP", "USERPROFILE", "WINDIR"
+]);
+const credentialName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/)
+  .refine((name) => !reservedCredentialNames.has(name.toUpperCase()));
+
 export const credentials = z.array(z.strictObject({
-  name: z.enum(["Management__ApiKey", "TaskApi__Key"]),
-  value: z.string().refine((value) => value.trim().length >= 32)
-})).length(2).refine((values) => new Set(values.map((value) => value.name)).size === 2,
-  "Exactly one management key and one task-application key are required.");
+  name: credentialName,
+  value: z.string().refine((value) => value.trim().length > 0)
+})).min(1).max(64)
+  .refine((values) => new Set(values.map((value) => value.name.toUpperCase())).size === values.length,
+    "Credential environment-variable names must be unique.")
+  .refine((values) => {
+    const key = values.find((value) => value.name === "Management__ApiKey")?.value;
+    return key !== undefined && key.trim().length >= 32;
+  }, "Credentials must include a Management__ApiKey of at least 32 non-blank characters.");

@@ -4,8 +4,12 @@ let session = 0;
 let controller = new AbortController();
 let timer;
 let idleTimer;
+let heartbeatTimer;
 let idle = false;
 let lastActivity = Date.now();
+let activitySinceHeartbeat = false;
+let heartbeatInFlight = false;
+let lastHeartbeatAt = 0;
 let refreshTask;
 let profiles = [];
 let profileSignature = "";
@@ -42,7 +46,12 @@ function disconnect() {
   controller = new AbortController();
   clearTimeout(timer);
   clearTimeout(idleTimer);
+  clearInterval(heartbeatTimer);
+  heartbeatTimer = undefined;
   idle = false;
+  activitySinceHeartbeat = false;
+  heartbeatInFlight = false;
+  lastHeartbeatAt = 0;
   refreshTask = undefined;
   profiles = [];
   profileSignature = "";
@@ -80,15 +89,17 @@ function pauseIfIdle() {
   clearTimeout(timer);
   clearTimeout(idleTimer);
   $("connection").textContent = "Idle / polling paused";
-  message("Dashboard polling is paused after 15 minutes of inactivity. Refresh the page to resume.");
+  message("Dashboard polling is paused after 15 minutes of inactivity. The backend will shut down after its idle timeout; launch ContainerControl.exe again to reconnect.");
   return true;
 }
 
 function activity() {
   if (!connected || idle || pauseIfIdle()) return;
   lastActivity = Date.now();
+  activitySinceHeartbeat = true;
   clearTimeout(idleTimer);
   idleTimer = setTimeout(pauseIfIdle, 15 * 60 * 1000);
+  if (Date.now() - lastHeartbeatAt >= 5000) void sendHeartbeat();
 }
 
 async function api(path, method = "GET", data) {
@@ -107,6 +118,28 @@ async function api(path, method = "GET", data) {
     throw new Error(`${value.title ?? "Request failed"}${details}`);
   }
   return value;
+}
+
+async function sendHeartbeat() {
+  if (!connected || heartbeatInFlight) return;
+  const current = session;
+  const active = activitySinceHeartbeat;
+  activitySinceHeartbeat = false;
+  heartbeatInFlight = true;
+  lastHeartbeatAt = Date.now();
+  try {
+    await api("/v1/heartbeat", "POST", { active });
+  } catch (error) {
+    if (current !== session || error.name === "AbortError") return;
+    if (error instanceof TypeError) {
+      disconnect();
+      message("The management backend is no longer available. Launch ContainerControl.exe to reconnect.", true);
+    } else {
+      message(`Backend heartbeat failed: ${error.message}`, true);
+    }
+  } finally {
+    if (current === session) heartbeatInFlight = false;
+  }
 }
 
 function badge(status) {
@@ -154,8 +187,8 @@ function configureCreate() {
 function configureCreateImage() {
   const image = profiles.find((entry) => entry.id === $("create-profile").value);
   $("create-notes").textContent = image?.kind === "imported"
-    ? "Imported images use their own startup defaults and pinned image IDs. No task-app credentials or automatic data volumes are added. Linux automatically receives an available localhost port when an application port is configured; Windows uses private NAT."
-    : "Linux uses the configured default localhost port. Windows uses a private NAT address. Configured task-app images use retained data volumes.";
+    ? "Imported images use their own startup defaults and pinned image IDs. No profile environment overrides or automatic data volumes are added. Linux automatically receives an available localhost port when an application port is configured; Windows uses private NAT."
+    : "Linux uses the configured default localhost port. Windows uses a private NAT address. Configured images use retained data volumes.";
 }
 
 function renderProfiles() {
@@ -465,7 +498,10 @@ async function connect(launchToken) {
     }
     connected = true;
     lastActivity = Date.now();
+    activitySinceHeartbeat = true;
     idleTimer = setTimeout(pauseIfIdle, 15 * 60 * 1000);
+    heartbeatTimer = setInterval(() => { void sendHeartbeat(); }, 30_000);
+    void sendHeartbeat();
     await refresh();
     if (current !== session) return;
     $("workspace").hidden = false;
@@ -511,7 +547,9 @@ $("restart-backend").addEventListener("click", async () => {
         connected = true;
         idle = false;
         lastActivity = Date.now();
+        activitySinceHeartbeat = true;
         idleTimer = setTimeout(pauseIfIdle, 15 * 60 * 1000);
+        void sendHeartbeat();
         await refresh();
         message("Backend restarted. Containers were not stopped.");
         $("connection").textContent = "Connected / localhost";

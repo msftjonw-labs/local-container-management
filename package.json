@@ -1,5 +1,5 @@
 {
-  "name": "cross-platform-task-api",
+  "name": "local-container-management-mcp",
   "version": "1.0.0",
   "private": true,
   "type": "module",
@@ -9,11 +9,9 @@
   "scripts": {
     "build": "tsc",
     "check": "tsc -p tsconfig.test.json",
-    "start": "node dist/main.js",
     "management:start": "node dist/management/main.js",
     "management:dev": "node --watch src/management/main.ts",
     "management:package": "node scripts/package-management.mjs",
-    "dev": "node --watch src/main.ts",
     "test": "npm run check && node --test tests/*.test.ts",
     "mcp:start": "node dist/mcp/main.js",
     "mcp:dev": "node src/mcp/main.ts",

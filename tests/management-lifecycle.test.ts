@@ -76,3 +76,71 @@ await startManagement(process.env, async url => console.log("LAUNCH " + new URL(
   await store.initialize();
   await store.close();
 });
+
+test("idle timeout honors active dashboard heartbeats and then shuts down gracefully", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "management-idle-"));
+  const probe = createServer();
+  await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
+  const address = probe.address();
+  assert.ok(address && typeof address !== "string");
+  const port = address.port;
+  await new Promise<void>((resolve, reject) => probe.close((error) => error ? reject(error) : resolve()));
+  const base = `http://127.0.0.1:${port}`;
+  const moduleUrl = new URL("../src/management/app.ts", import.meta.url).href;
+  const script = `import { startManagement } from ${JSON.stringify(moduleUrl)};
+await startManagement(process.env, async url => console.log("LAUNCH " + new URL(url).hash.slice(8)));`;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
+    env: {
+      ...process.env, Management__ApiKey: randomBytes(32).toString("hex"),
+      Management__Port: String(port), Management__Directory: directory,
+      Management__Config: join(process.cwd(), "management.config.json"),
+      Management__IdleTimeoutMs: "1500"
+    },
+    stdio: ["ignore", "pipe", "pipe"], windowsHide: true
+  });
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+  const token = await new Promise<string>((resolve, reject) => {
+    let output = "";
+    const timeout = setTimeout(() => reject(new Error("Backend did not start.")), 15_000);
+    child.stdout.on("data", (chunk: Buffer) => {
+      output += chunk.toString();
+      const match = /LAUNCH ([a-f0-9]{64})/.exec(output);
+      if (match?.[1]) { clearTimeout(timeout); resolve(match[1]); }
+    });
+    child.once("error", reject);
+    child.once("exit", (code) => reject(new Error(`Backend exited before startup (${code}).`)));
+  });
+  const signIn = await fetch(`${base}/v1/session`, {
+    method: "POST", headers: { Origin: base, "Content-Type": "application/json" },
+    body: JSON.stringify({ launchToken: token })
+  });
+  assert.equal(signIn.status, 200);
+  const headers = {
+    Cookie: signIn.headers.get("set-cookie")!.split(";")[0]!,
+    Origin: base,
+    "Content-Type": "application/json"
+  };
+  const started = Date.now();
+  while (Date.now() - started < 2500) {
+    assert.equal((await fetch(`${base}/v1/heartbeat`, {
+      method: "POST", headers, body: JSON.stringify({ active: true })
+    })).status, 200);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  assert.equal(child.exitCode, null, "Active heartbeats should keep the backend running.");
+  assert.equal((await fetch(`${base}/v1/heartbeat`, {
+    method: "POST", headers, body: JSON.stringify({ active: false })
+  })).status, 200);
+  let exitTimeout: NodeJS.Timeout | undefined;
+  const [code] = await Promise.race([
+    once(child, "exit"),
+    new Promise<never>((_, reject) => { exitTimeout = setTimeout(() => reject(new Error("Idle backend did not stop.")), 5000); })
+  ]).finally(() => { if (exitTimeout) clearTimeout(exitTimeout); });
+  assert.equal(code, 0);
+  const store = new ManagementStore(directory);
+  await store.initialize();
+  await store.close();
+});

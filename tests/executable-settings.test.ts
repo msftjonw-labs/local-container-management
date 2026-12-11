@@ -32,15 +32,17 @@ test("executable settings resolve external paths relative to their file, indepen
   await assert.rejects(executableSettings(path), SyntaxError);
 });
 
-test("packaged credential import requires unique, strong, expected credential names", () => {
+test("packaged credentials require a strong management key and accept safe app environment values", () => {
   const key = "test-key-with-at-least-32-characters";
-  const valid = [{ name: "Management__ApiKey", value: key }, { name: "TaskApi__Key", value: key }];
+  const valid = [{ name: "Management__ApiKey", value: key }, { name: "ExampleApp__Mode", value: "production" }];
   assert.deepEqual(credentials.parse(valid), valid);
   for (const input of [
-    [], [valid[0]], [valid[0], valid[0]],
-    [{ name: "Management__ApiKey", value: "short" }, valid[1]],
+    [], [valid[1]], [valid[0], { name: "management__apikey", value: key }],
+    [{ name: "Management__ApiKey", value: "short" }],
     [valid[0], { name: "NODE_OPTIONS", value: key }],
-    [valid[0], { name: "TaskApi__Key", value: key, command: "untrusted" }]
+    [valid[0], { name: "Bad-Name", value: key }],
+    [valid[0], { name: "ExampleApp__Mode", value: "" }],
+    [valid[0], { name: "ExampleApp__Mode", value: "production", command: "untrusted" }]
   ]) {
     assert.equal(credentials.safeParse(input).success, false);
   }
@@ -48,7 +50,7 @@ test("packaged credential import requires unique, strong, expected credential na
 
 test("saved credentials use bounded non-interactive PowerShell and validate decrypted output", async () => {
   const key = "test-key-with-at-least-32-characters";
-  const values = [{ name: "Management__ApiKey", value: key }, { name: "TaskApi__Key", value: key }];
+  const values = [{ name: "Management__ApiKey", value: key }, { name: "ExampleApp__Mode", value: "production" }];
   const path = "C:\\data\\credentials with spaces.clixml";
   const result = await loadSavedCredentials(path, { SystemRoot: "C:\\Windows" }, async (file, args, options) => {
     assert.ok(file.endsWith("powershell.exe"));
@@ -73,6 +75,6 @@ test("credential import never propagates decrypted secrets or child-process erro
   for (const stdout of [secret, JSON.stringify([{ name: secret, value: secret }])]) {
     await assert.rejects(loadSavedCredentials("credentials.clixml", {}, async () => ({ stdout })),
       (error: unknown) =>
-        error instanceof Error && error.message.includes("Saved credentials must contain") && !error.message.includes(secret));
+        error instanceof Error && error.message.includes("Saved credentials must include") && !error.message.includes(secret));
   }
 });
