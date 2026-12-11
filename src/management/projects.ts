@@ -211,13 +211,15 @@ export class BuildKitProjects implements ProjectBuilder {
     }
     const supported = (builder: Builder) => builder.Err ? [] : [...new Set(builder.Nodes
       .filter((node) => !node.Err && node.Status === "running").flatMap((node) => node.Platforms ?? []))];
+    const compatible = (builder: Builder, platform: Platform) => supported(builder).some(
+      (value) => value.replace(/^windows\([^)]+\)\//, "windows/") === `${platform}/amd64`);
     const selections = platforms(input.target ?? "both").map((platform): BuilderSelection => {
       const requested = input[platform]?.builder;
       const pinned = requested ?? this.config.builders[platform];
-      const candidates = builders.filter((builder) => supported(builder).includes(`${platform}/amd64`));
+      const candidates = builders.filter((builder) => compatible(builder, platform));
       candidates.sort((a, b) => Number(!!b.Current) - Number(!!a.Current) || a.Name.localeCompare(b.Name));
       const selected = pinned ? builders.find((builder) => builder.Name === pinned) : candidates[0];
-      const available = !!selected && supported(selected).includes(`${platform}/amd64`);
+      const available = !!selected && compatible(selected, platform);
       return {
         platform, name: pinned ?? selected?.Name,
         source: requested ? "request" : pinned ? "configured" : "discovered", available,

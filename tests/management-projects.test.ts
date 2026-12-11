@@ -265,6 +265,29 @@ test("environment discovery returns real selected names and platforms without le
   assert.equal(override.selections[0]!.available, false);
 });
 
+test("Windows builder selection accepts OS-version-qualified amd64 platforms without accepting incompatible nodes", async () => {
+  const inventory = [
+    { Name: "arm-current", Current: true, Nodes: [{ Status: "running", Platforms: ["windows(10.0.26310)/arm64"] }] },
+    { Name: "stopped", Nodes: [{ Status: "stopped", Platforms: ["windows(10.0.26310)/amd64"] }] },
+    { Name: "windows", Nodes: [{ Status: "running", Platforms: ["windows(10.0.26310)/amd64"] }] }
+  ].map((entry) => JSON.stringify(entry)).join("\n");
+  for (const settings of [{}, { builders: { windows: "windows" } }]) {
+    const { builder } = captureBuilds(configuration.parse(settings), inventory);
+    const environment = await builder.environment({ target: "windows" });
+    assert.equal(environment.selections[0]!.name, "windows");
+    assert.equal(environment.selections[0]!.available, true);
+    assert.deepEqual(environment.builders.find((entry) => entry.name === "windows")!.platforms, ["windows(10.0.26310)/amd64"]);
+    const incompatible = await builder.environment({ target: "windows", windows: { builder: "arm-current" } });
+    assert.equal(incompatible.selections[0]!.available, false);
+    const stopped = await builder.environment({ target: "windows", windows: { builder: "stopped" } });
+    assert.equal(stopped.selections[0]!.available, false);
+    const linux = await builder.environment({ target: "linux", linux: { builder: "windows" } });
+    assert.equal(linux.selections[0]!.available, false);
+    const requested = await builder.environment({ target: "windows", windows: { builder: "windows" } });
+    assert.equal(requested.selections[0]!.available, true);
+  }
+});
+
 test("Dockerfile modes expose missing host artifacts and allow explicit native source generation without overwriting existing recipes", async (t) => {
   const original = 'FROM mcr.microsoft.com/windows/servercore:ltsc2022\nCOPY ["artifacts/server app.exe", "C:/app/server.exe"]\n';
   const directory = await project(t, { "Cargo.toml": "[package]\n", "Dockerfile.windows": original });

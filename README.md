@@ -145,7 +145,8 @@ For each selected platform, LCM:
 
 - Uses an explicit `linux.builder` / `windows.builder` override first, then the optional
   `builders.linux` / `builders.windows` defaults in `management.config.json`. Otherwise it discovers
-  running builders advertising the requested `linux/amd64` or `windows/amd64` platform. The current
+  running builders advertising the requested `linux/amd64` or `windows/amd64` platform, including
+  OS-version-qualified Windows platforms such as `windows(10.0.26310)/amd64`. The current
   compatible Buildx builder wins; other compatible builders are chosen in name order. Explicit or
   configured builders are bootstrapped; unavailable overrides fail rather than silently switching.
 - In the default `dockerfileMode: "auto"`, uses an explicit `dockerfile` path first, then detects `Dockerfile.linux` / `Dockerfile.windows`,
