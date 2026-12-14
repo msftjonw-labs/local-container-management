@@ -10,6 +10,7 @@ import { ManagementStore } from "./store.ts";
 import { DashboardSessions } from "./sessions.ts";
 import { ManagementEvents } from "./events.ts";
 import { BuildKitProjects } from "./projects.ts";
+import { buildCommandRunner } from "./build-diagnostics.ts";
 
 export async function startManagement(
   env: NodeJS.ProcessEnv = process.env,
@@ -60,7 +61,7 @@ export async function startManagement(
         fatal = true;
         console.error("Management persistence failed; stopping:", error instanceof Error ? error.name : "unknown error");
         void shutdown().catch(fail);
-      }, events, new BuildKitProjects(config, commandRunner(config.buildTimeoutMs), commandRunner(10_000)), resolve(settings.Management__Config));
+      }, events, new BuildKitProjects(config, buildCommandRunner(config.buildTimeoutMs), commandRunner(10_000), commandRunner(60_000)), resolve(settings.Management__Config));
     const server = createManagementApi(service, settings.Management__ApiKey, sessions, (action) => {
       if (lifecyclePending || stopping) throw new ManagementError(409, "lifecycle_busy", "The backend is already stopping or restarting.");
       lifecyclePending = true;

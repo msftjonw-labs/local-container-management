@@ -195,7 +195,7 @@ function buildCard(build) {
 function inventoryTable(entries, deploymentId) {
   const wrapper = node("div", undefined, "table-wrap");
   const table = node("table");
-  table.setAttribute("aria-label", deploymentId ? `Containers for ${deploymentId}` : "Other containers (read-only)");
+  table.setAttribute("aria-label", deploymentId ? `Containers for ${deploymentId}` : "Discovered containers");
   const head = node("thead");
   const columns = node("tr");
   for (const title of ["Name / ID", "Platform", "Image", "State / health", "Ownership", "Application"]) columns.append(node("th", title));
@@ -214,7 +214,7 @@ function inventoryTable(entries, deploymentId) {
       profiles.find((profile) => profile.id === instance?.profile)?.[platform]?.image ?? instance?.profile ?? "-";
     row.append(name, node("td", platform), node("td", image), status,
       node("td", deploymentId ? `Managed: ${deploymentId}` : container?.managed
-        ? `Managed: ${container.deploymentId ?? "-"} / deployment unavailable / read-only` : "Unmanaged / read-only"), link);
+        ? `Managed: ${container.deploymentId ?? "-"} / deployment unavailable` : "Not registered with LCM"), link);
     body.append(row);
   }
   table.append(head, body);
@@ -260,7 +260,6 @@ function render() {
     .filter((container) => !assigned.has(container))
     .map((container) => ({ container, platform: container.platform, state: container.state }))).filter(matches);
   $("containers").replaceChildren(...(otherEntries.length ? [inventoryTable(otherEntries)] : []));
-  $("other-containers").hidden = !otherEntries.length;
   $("inventory-empty").hidden = Boolean(shownGroups.length || otherEntries.length);
   $("inventory-empty").textContent = visible.some((runtime) => !runtime.available)
       ? "Inventory unavailable for one or more platforms. See runtime status above."

@@ -2,15 +2,15 @@ import { execFile } from "node:child_process";
 import { isIP } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
-import { ManagementError } from "./models.ts";
+import { instance as instanceSchema, ManagementError } from "./models.ts";
 import type { Configuration, Instance, Platform, RuntimeProfile } from "./models.ts";
 
 export interface Command {
-  executable: "wslc" | "nerdctl" | "docker";
+  executable: "wslc" | "docker" | "wsl";
   args: string[];
   env?: NodeJS.ProcessEnv;
 }
-export type Runner = (command: Command) => Promise<{ stdout: string; stderr: string }>;
+export type Runner = (command: Command) => Promise<{ stdout: string; stderr: string; truncated?: boolean }>;
 
 function commandFailureMessage(command: Command, code: string): string {
   const reason = code === "runtime_not_found" ? `${command.executable} was not found on the backend account's PATH.`
@@ -18,13 +18,14 @@ function commandFailureMessage(command: Command, code: string): string {
     : code === "runtime_timeout" ? `${command.executable} exceeded the configured command timeout.`
     : code === "runtime_output_limit" ? `${command.executable} exceeded the bounded diagnostic output limit.`
     : `${command.executable} could not complete the runtime request.`;
+  if (command.executable === "wsl") return `${reason} Check the configured WSL2 distribution, its Docker Engine service and Docker CLI with Buildx. LCM uses that distribution's default Docker context, not a Windows TCP BuildKit endpoint.`;
   if (command.executable === "wslc") {
     const index = command.args.indexOf("--session");
     const session = index >= 0 ? command.args[index + 1] : undefined;
     const selection = session && /^[a-z][a-z0-9-]{0,39}$/.test(session) ? ` The configured WSLc session is '${session}'; verify it exists and is reachable under the backend's Windows account.` : "";
     return `${reason} Check WSL 2.9.3 or later (wsl --version), wslc installation/help (wslc --help), and WSL service/session connectivity.${selection} Re-run the same inventory under that account. BuildKit compilation is separate from WSLc image import and container execution.`;
   }
-  if (command.executable === "nerdctl") return `${reason} Check nerdctl installation, the containerd service/named pipe, configured namespace and backend account permissions. A reachable container runtime does not establish BuildKit builder availability.`;
+  if (command.args[0] === "--context") return `${reason} Check the configured Windows Docker context, its Docker Engine service, Windows-container mode, and named-pipe permissions for the backend account. Use docker --context <configured-context> info under the same account. Docker access is privileged; VS Code and LCM do not need elevation when that account has engine access.`;
   return `${reason} Check Docker CLI with Buildx, docker buildx ls, and connectivity to the configured builder endpoints. Builder endpoints and raw CLI output are not included because they may contain credentials.`;
 }
 
@@ -79,26 +80,29 @@ export interface ContainerView {
   url?: string;
 }
 export interface Runtime {
+  readonly windowsDockerContext?: string;
   probe?(platform: Platform): Promise<void>;
   images(platform: Platform): Promise<string[]>;
+  adopt?(platform: Platform, containerId: string): Promise<Instance>;
   validate(platform: Platform, instance: Instance): Promise<string | void>;
   list(platform: Platform, managerId: string): Promise<ContainerView[]>;
   inspect(platform: Platform, name: string, managerId: string): Promise<ContainerView | undefined>;
   create(platform: Platform, managerId: string, deploymentId: string, instance: Instance): Promise<void>;
-  remove(platform: Platform, managerId: string, deploymentId: string): Promise<void>;
-  start(platform: Platform, managerId: string, deploymentId: string): Promise<void>;
-  stop(platform: Platform, managerId: string, deploymentId: string): Promise<void>;
+  remove(platform: Platform, managerId: string, deploymentId: string, instance?: Instance): Promise<void>;
+  start(platform: Platform, managerId: string, deploymentId: string, instance?: Instance): Promise<void>;
+  stop(platform: Platform, managerId: string, deploymentId: string, instance?: Instance): Promise<void>;
   ready(platform: Platform, managerId: string, deploymentId: string, instance: Instance): Promise<string | undefined>;
   address(platform: Platform, managerId: string, deploymentId: string, instance: Instance): Promise<string | undefined>;
   logs(platform: Platform, managerId: string, deploymentId: string, tail: number, instance?: Instance): Promise<string>;
 }
 const ownerLabel = "io.cross-platform.management";
 const deploymentLabel = "io.cross-platform.deployment";
-export function containerName(managerId: string, deploymentId: string, platform: Platform): string {
-  return `cpa-${managerId}-${deploymentId}-${platform}`;
+export function containerName(managerId: string, deploymentId: string, platform: Platform, instance?: Instance): string {
+  return instance?.adopted?.name ?? `cpa-${managerId}-${deploymentId}-${platform}`;
 }
 
 export class CliRuntime implements Runtime {
+  readonly windowsDockerContext: string;
   private readonly config: Configuration;
   private readonly run: Runner;
   private readonly environment: NodeJS.ProcessEnv;
@@ -111,6 +115,7 @@ export class CliRuntime implements Runtime {
     probeRun: Runner = run
   ) {
     this.config = config;
+    this.windowsDockerContext = config.windowsDockerContext;
     this.run = run;
     this.environment = environment;
     this.probeRun = probeRun;
@@ -118,10 +123,19 @@ export class CliRuntime implements Runtime {
 
   private async command(platform: Platform, args: string[], env?: NodeJS.ProcessEnv, run = this.run) {
     const prefix = platform === "windows"
-      ? ["--namespace", this.config.namespace]
+      ? ["--context", this.windowsDockerContext]
       : this.config.wslcSession ? ["--session", this.config.wslcSession] : [];
-    const command: Command = { executable: platform === "linux" ? "wslc" : "nerdctl", args: [...prefix, ...args], env };
-    try { return await run(command); }
+    const command: Command = { executable: platform === "linux" ? "wslc" : "docker", args: [...prefix, ...args], env };
+    try {
+      if (platform === "windows") {
+        const info = await run({ ...command, args: [...prefix, "info", "--format", "json"] });
+        const engine = this.parse(info.stdout, z.object({ OSType: z.string(), Architecture: z.string() }));
+        if (engine.OSType !== "windows" || !["amd64", "x86_64"].includes(engine.Architecture)) {
+          throw new ManagementError(503, "incompatible_runtime", "The configured Docker context must connect to a Windows amd64 engine. LCM will not switch Docker Desktop modes or use the ambient context.");
+        }
+      }
+      return await run(command);
+    }
     catch (error) {
       if (!(error instanceof ManagementError && error.code.startsWith("runtime_"))) throw error;
       throw new ManagementError(error.status, error.code, commandFailureMessage(command, error.code));
@@ -186,6 +200,98 @@ export class CliRuntime implements Runtime {
     }
   }
 
+  async adopt(platform: Platform, containerId: string): Promise<Instance> {
+    const portBindings = z.record(z.string(), z.array(z.object({ HostIp: z.string(), HostPort: z.string() })).nullable()).nullish();
+    const snapshot = inspected.extend({
+      Image: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+      Ports: portBindings,
+      Config: inspected.shape.Config.extend({
+        Env: z.array(z.string()).nullish()
+      }).passthrough(),
+      HostConfig: z.object({
+        NetworkMode: z.string(), Isolation: z.string().optional(),
+        PortBindings: portBindings,
+        RestartPolicy: z.object({
+          Name: z.enum(["no", "always", "unless-stopped", "on-failure"]), MaximumRetryCount: z.number().int().min(0)
+        })
+      }).passthrough(),
+      NetworkSettings: z.object({
+        Networks: z.record(z.string(), z.record(z.string(), z.unknown())).nullish()
+      }).optional(),
+      Mounts: z.array(z.unknown())
+    });
+    const { stdout } = await this.command(platform, ["inspect", "--type", "container", containerId]);
+    const [value] = this.parse(stdout, z.array(snapshot).length(1));
+    if (!value || value.Id !== containerId) throw new ManagementError(409, "container_changed", "The selected container identity changed. Refresh inventory.");
+    if (value.Config.Labels?.[ownerLabel] || value.Config.Labels?.[deploymentLabel]) {
+      throw new ManagementError(409, "ownership_conflict", "This container already has LCM ownership labels. Use its original deployment.");
+    }
+    const incompatible = (setting = "runtime configuration") => new ManagementError(409, "unsupported_container_configuration",
+      `LCM cannot safely recreate this container's ${setting}. Adoption supports image-default startup settings, environment, TCP port mappings and restart policy, but not mounts or advanced runtime overrides. The existing container was not changed.`);
+    const image = await this.command(platform, ["image", "inspect", value.Image]);
+    const [metadata] = this.parse(image.stdout, z.array(z.object({
+      Os: z.string(), Architecture: z.string(), Config: z.record(z.string(), z.unknown())
+    })).length(1));
+    if (!metadata || metadata.Os !== platform || metadata.Architecture !== "amd64") throw incompatible();
+    for (const key of ["Cmd", "Entrypoint", "User", "WorkingDir", "Healthcheck", "Shell", "StopSignal", "StopTimeout", "ArgsEscaped", "Labels", "ExposedPorts"]) {
+      // WSLc omits ExposedPorts and reports published bindings as top-level Ports.
+      if (platform === "linux" && key === "ExposedPorts" && value.Config[key] === undefined) continue;
+      const normalize = (entry: unknown) => entry === undefined || entry === null || (key === "StopSignal" && entry === "") ||
+        (typeof entry === "object" && !Array.isArray(entry) && !Object.keys(entry).length) ? null : entry;
+      if (JSON.stringify(normalize(value.Config[key])) !== JSON.stringify(normalize(metadata.Config[key]))) throw incompatible(`Config.${key}`);
+    }
+    const defaults = (entry: unknown): boolean => entry === null || entry === false || entry === 0 || entry === "" ||
+      (Array.isArray(entry) ? entry.every(defaults) : typeof entry === "object" && entry !== null && Object.values(entry).every(defaults));
+    if (["Tty", "OpenStdin", "StdinOnce", "Domainname", "MacAddress"].some((key) => value.Config[key] && !defaults(value.Config[key])) ||
+        (typeof value.Config.Hostname === "string" && value.Config.Hostname && !value.Id.startsWith(value.Config.Hostname))) throw incompatible("interactive or hostname settings");
+    const host = value.HostConfig;
+    const supported = new Set(["NetworkMode", "Isolation", "PortBindings", "RestartPolicy"]);
+    for (const [key, entry] of Object.entries(host)) {
+      if (supported.has(key) || defaults(entry)) continue;
+      if (platform === "windows" && key === "Runtime" && entry === "io.containerd.runhcs.v1") continue;
+      if (key === "LogConfig" && JSON.stringify(entry) === '{"Type":"json-file","Config":{}}') continue;
+      if (platform === "linux" && ((key === "ShmSize" && entry === 67108864) ||
+          (key === "IpcMode" && entry === "private") || (key === "CgroupnsMode" && entry === "private") ||
+          (key === "Runtime" && entry === "runc"))) continue;
+      throw incompatible(/^[A-Za-z0-9]{1,60}$/.test(key) ? `HostConfig.${key}` : "advanced host settings");
+    }
+    if (value.Mounts.length || ![platform === "windows" ? "nat" : "default", ...(platform === "linux" ? ["bridge"] : [])].includes(host.NetworkMode) ||
+        (platform === "windows" && host.Isolation !== "hyperv")) throw incompatible();
+    const networks = Object.values(value.NetworkSettings?.Networks ?? {});
+    if (networks.length > 1) throw incompatible();
+    for (const network of networks) {
+      if (["IPAMConfig", "Links", "DriverOpts"].some((key) => network[key] && !defaults(network[key])) ||
+          (Array.isArray(network.Aliases) && network.Aliases.some((alias) =>
+            alias !== value.Name.replace(/^\//, "") && alias !== value.Id && alias !== value.Id.slice(0, 12)))) throw incompatible("custom networking");
+    }
+    const publish: NonNullable<Instance["runtimeOptions"]>["publish"] = [];
+    for (const [key, bindings] of Object.entries(host.PortBindings ?? (platform === "linux" ? value.Ports : undefined) ?? {})) {
+      if (!/^\d+\/tcp$/.test(key)) throw incompatible();
+      for (const binding of bindings ?? []) publish.push({
+        hostIp: binding.HostIp, hostPort: Number(binding.HostPort), containerPort: Number(key.split("/")[0])
+      });
+    }
+    const env: Record<string, string> = {};
+    for (const variable of value.Config.Env ?? []) {
+      const separator = variable.indexOf("=");
+      if (separator <= 0 || Object.hasOwn(env, variable.slice(0, separator))) throw incompatible();
+      env[variable.slice(0, separator)] = variable.slice(separator + 1);
+    }
+    const exposed = metadata.Config.ExposedPorts;
+    const ports = Object.keys(exposed && typeof exposed === "object" ? exposed : {});
+    const containerPort = publish.length === 1 ? publish[0]?.containerPort :
+      ports.length === 1 && /^\d+\/tcp$/.test(ports[0]!) ? Number(ports[0]!.split("/")[0]) : undefined;
+    const parsed = instanceSchema.safeParse({
+      adopted: { id: value.Id, name: value.Name.replace(/^\//, "") },
+      ...(platform === "windows" ? { windowsDockerContext: this.windowsDockerContext } : {}),
+      ...(platform === "linux" && publish.length === 1 ? { hostPort: publish[0]?.hostPort } : {}),
+      custom: { image: value.Config.Image, resolvedImage: value.Image, pull: false, environment: env, containerPort },
+      runtimeOptions: { publish, restart: host.RestartPolicy.Name, maximumRetryCount: host.RestartPolicy.MaximumRetryCount }
+    });
+    if (!parsed.success) throw incompatible();
+    return parsed.data;
+  }
+
   private async names(platform: Platform): Promise<z.infer<typeof row>[]> {
     const { stdout } = await this.command(platform, ["ps", "--all", "--no-trunc", "--format", "json"]);
     const text = stdout.replace(/^\uFEFF/, "").trim();
@@ -222,9 +328,13 @@ export class CliRuntime implements Runtime {
     return this.details(platform, name, managerId);
   }
 
-  private async owned(platform: Platform, managerId: string, deploymentId: string): Promise<ContainerView | undefined> {
-    const name = containerName(managerId, deploymentId, platform);
+  private async owned(platform: Platform, managerId: string, deploymentId: string, instance?: Instance): Promise<ContainerView | undefined> {
+    const name = containerName(managerId, deploymentId, platform, instance);
     const existing = await this.inspect(platform, name, managerId);
+    if (instance?.adopted) {
+      if (existing && existing.id !== instance.adopted.id) throw new ManagementError(409, "ownership_conflict", "The adopted container was replaced outside LCM. Refresh inventory; LCM will not control the replacement.");
+      return existing;
+    }
     if (existing && (!existing.managed || existing.deploymentId !== deploymentId)) {
       throw new ManagementError(409, "ownership_conflict", `Container '${name}' is not owned by this deployment.`);
     }
@@ -244,7 +354,13 @@ export class CliRuntime implements Runtime {
         args.push("--env", `${key}=${value}`);
       }
       if (platform === "windows") args.push("--isolation", "hyperv", "--network", "nat");
-      else if (instance.hostPort && custom.containerPort) {
+      if (instance.runtimeOptions) {
+        const options = instance.runtimeOptions;
+        if (options.restart !== "no") args.push("--restart", options.restart === "on-failure" && options.maximumRetryCount
+          ? `on-failure:${options.maximumRetryCount}` : options.restart);
+        for (const binding of options.publish) args.push("--publish",
+          `${binding.hostIp ? `${binding.hostIp}:` : ""}${binding.hostPort}:${binding.containerPort}`);
+      } else if (platform === "linux" && instance.hostPort && custom.containerPort) {
         args.push("--publish", `127.0.0.1:${instance.hostPort}:${custom.containerPort}`);
       }
       args.push(custom.resolvedImage ?? custom.image);
@@ -277,22 +393,23 @@ export class CliRuntime implements Runtime {
     await this.command(platform, args, env);
   }
 
-  async remove(platform: Platform, managerId: string, deploymentId: string): Promise<void> {
-    const existing = await this.owned(platform, managerId, deploymentId);
+  async remove(platform: Platform, managerId: string, deploymentId: string, instance?: Instance): Promise<void> {
+    const existing = await this.owned(platform, managerId, deploymentId, instance);
     if (!existing) return;
-    if (existing.running) await this.command(platform, ["stop", existing.name]);
-    await this.command(platform, ["rm", existing.name]);
+    const target = instance?.adopted ? existing.id : existing.name;
+    if (existing.running) await this.command(platform, ["stop", target]);
+    await this.command(platform, ["rm", target]);
   }
 
-  async start(platform: Platform, managerId: string, deploymentId: string): Promise<void> {
-    const existing = await this.owned(platform, managerId, deploymentId);
+  async start(platform: Platform, managerId: string, deploymentId: string, instance?: Instance): Promise<void> {
+    const existing = await this.owned(platform, managerId, deploymentId, instance);
     if (!existing) throw new ManagementError(404, "container_missing", "Container is missing; use restart to recreate it.");
-    if (!existing.running) await this.command(platform, ["start", existing.name]);
+    if (!existing.running) await this.command(platform, ["start", instance?.adopted ? existing.id : existing.name]);
   }
 
-  async stop(platform: Platform, managerId: string, deploymentId: string): Promise<void> {
-    const existing = await this.owned(platform, managerId, deploymentId);
-    if (existing?.running) await this.command(platform, ["stop", existing.name]);
+  async stop(platform: Platform, managerId: string, deploymentId: string, instance?: Instance): Promise<void> {
+    const existing = await this.owned(platform, managerId, deploymentId, instance);
+    if (existing?.running) await this.command(platform, ["stop", instance?.adopted ? existing.id : existing.name]);
   }
 
   async ready(platform: Platform, managerId: string, deploymentId: string, instance: Instance): Promise<string | undefined> {
@@ -315,26 +432,26 @@ export class CliRuntime implements Runtime {
     throw new ManagementError(504, "health_timeout", "Container did not become healthy before the readiness deadline.");
   }
 
+  private async windowsAddress(name: string): Promise<string | undefined> {
+    const { stdout } = await this.command("windows", ["inspect", "--type", "container", name]);
+    const [details] = this.parse(stdout, z.array(inspected).length(1));
+    return Object.values(details?.NetworkSettings?.Networks ?? {}).map((network) => network.IPAddress)
+      .find((value) => value && isIP(value) === 4 && /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(value));
+  }
+
   async address(platform: Platform, managerId: string, deploymentId: string, instance: Instance): Promise<string | undefined> {
-    const existing = await this.owned(platform, managerId, deploymentId);
+    const existing = await this.owned(platform, managerId, deploymentId, instance);
     if (!existing?.running) throw new ManagementError(502, "container_not_running", "Container is not running.");
     if (instance.custom) {
       if (!instance.custom.containerPort) return undefined;
       if (platform === "linux") return instance.hostPort ? `http://127.0.0.1:${instance.hostPort}` : undefined;
-      const { stdout } = await this.command(platform, ["inspect", "--type", "container", existing.name]);
-      const [details] = this.parse(stdout, z.array(inspected).length(1));
-      const ip = Object.values(details?.NetworkSettings?.Networks ?? {}).map((network) => network.IPAddress)
-        .find((value) => value && isIP(value) === 4 && /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(value));
+      const ip = await this.windowsAddress(instance.adopted ? existing.id : existing.name);
       return ip ? `http://${ip}:${instance.custom.containerPort}` : undefined;
     }
     const profile = this.profile(platform, instance);
     let address = "127.0.0.1";
     if (platform === "windows") {
-      // nerdctl Windows may omit NetworkSettings; query the Node.js container's actual interfaces.
-      const script = "console.log(JSON.stringify(Object.values(require('node:os').networkInterfaces()).flat().filter(x=>x.family==='IPv4'&&!x.internal).map(x=>x.address)))";
-      const { stdout } = await this.command(platform, ["exec", existing.name, "C:\\node\\node.exe", "-e", script]);
-      const addresses = this.parse(stdout, z.array(z.string()));
-      const selected = addresses.find((ip) => isIP(ip) === 4 && /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip));
+      const selected = await this.windowsAddress(instance.adopted ? existing.id : existing.name);
       if (!selected) throw new ManagementError(502, "container_address_missing", "No private Windows container IPv4 address was found.");
       address = selected;
     }
@@ -342,9 +459,9 @@ export class CliRuntime implements Runtime {
   }
 
   async logs(platform: Platform, managerId: string, deploymentId: string, tail: number, instance?: Instance): Promise<string> {
-    const existing = await this.owned(platform, managerId, deploymentId);
+    const existing = await this.owned(platform, managerId, deploymentId, instance);
     if (!existing) throw new ManagementError(404, "container_missing", "Container does not exist.");
-    const { stdout, stderr } = await this.command(platform, ["logs", "--tail", String(tail), existing.name]);
+    const { stdout, stderr } = await this.command(platform, ["logs", "--tail", String(tail), instance?.adopted ? existing.id : existing.name]);
     let text = stdout + stderr;
     for (const value of Object.values(instance?.custom?.environment ?? {})) {
       if (value) text = text.replaceAll(value, "[REDACTED]");

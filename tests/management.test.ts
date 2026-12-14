@@ -36,6 +36,7 @@ const config = configuration.parse({
 });
 
 class FakeRuntime implements Runtime {
+  windowsDockerContext?: string;
   containers = new Map<string, ContainerView>();
   calls: string[] = [];
   failWindows = false;
@@ -44,6 +45,16 @@ class FakeRuntime implements Runtime {
   logsFailure = false;
   gate: Promise<void> = Promise.resolve();
   async images(platform: Platform): Promise<string[]> { return [`demo-${platform}:local`]; }
+  async adopt(platform: Platform, containerId: string): Promise<Instance> {
+    const container = [...this.containers.values()].find((entry) => entry.id === containerId && entry.platform === platform);
+    if (!container) throw new ManagementError(404, "container_missing", "Container does not exist.");
+    return {
+      adopted: { id: container.id, name: container.name },
+      ...(platform === "windows" ? { windowsDockerContext: this.windowsDockerContext } : {}),
+      custom: { image: container.image, resolvedImage: `sha256:${"a".repeat(64)}`, pull: false, environment: {}, containerPort: 8080 },
+      runtimeOptions: { publish: [], restart: "no", maximumRetryCount: 0 }
+    };
+  }
 
   async validate(platform: Platform, instance: Instance): Promise<string | void> {
     this.calls.push(`validate:${platform}`);
@@ -67,18 +78,18 @@ class FakeRuntime implements Runtime {
       managed: true, deploymentId: id, state: "running", health: null
     });
   }
-  async remove(platform: Platform, managerId: string, id: string): Promise<void> {
+  async remove(platform: Platform, managerId: string, id: string, instance?: Instance): Promise<void> {
     this.calls.push(`remove:${platform}`);
-    this.containers.delete(containerName(managerId, id, platform));
+    this.containers.delete(containerName(managerId, id, platform, instance));
   }
-  async start(platform: Platform, managerId: string, id: string): Promise<void> {
+  async start(platform: Platform, managerId: string, id: string, instance?: Instance): Promise<void> {
     this.calls.push(`start:${platform}`);
-    const container = this.containers.get(containerName(managerId, id, platform));
+    const container = this.containers.get(containerName(managerId, id, platform, instance));
     if (container) container.running = true;
   }
-  async stop(platform: Platform, managerId: string, id: string): Promise<void> {
+  async stop(platform: Platform, managerId: string, id: string, instance?: Instance): Promise<void> {
     this.calls.push(`stop:${platform}`);
-    const container = this.containers.get(containerName(managerId, id, platform));
+    const container = this.containers.get(containerName(managerId, id, platform, instance));
     if (container) container.running = false;
   }
   async ready(platform: Platform, managerId: string, id: string, instance: Instance): Promise<string | undefined> {
@@ -231,8 +242,11 @@ test("clearing history persists deletion of completed records but retains active
 
 test("project builds persist partial imports, expose catalog images and deploy them without profile assumptions", async (t) => {
   let failWindows = true;
-  const builder: ProjectBuilder = { async build(input, platform, progress) {
+  const builder: ProjectBuilder = { async build(input, platform, progress, diagnostic) {
     await progress("building");
+    await diagnostic?.({ phase: "build-export", command: "docker buildx build", builder: "configured",
+      timestamp: new Date().toISOString(), durationMs: 12, exitCode: platform === "windows" ? 1 : 0,
+      outcome: platform === "windows" ? "failed" : "succeeded", output: "compiler: diagnostic details", truncated: false });
     if (platform === "windows" && failWindows) throw new ManagementError(503, "builder_unavailable", "Windows builder unavailable.");
     await progress("loading");
     await progress("validating");
@@ -246,6 +260,9 @@ test("project builds persist partial imports, expose catalog images and deploy t
   }));
   assert.equal(first.status, "partial");
   assert.equal(first.results[1].error.code, "builder_unavailable");
+  assert.equal(first.results[1].failureStage, "building");
+  assert.equal(first.results[1].diagnostics[0].output, "compiler: diagnostic details");
+  assert.deepEqual((await store.read()).builds[0]!.results[1]!.diagnostics, first.results[1].diagnostics);
   let image = (await (await request("/v1/profiles")).json()).find((entry: { id: string }) => entry.id === "project");
   assert.deepEqual(image.platforms, ["linux"]);
   assert.equal(image.kind, "imported");
@@ -275,6 +292,9 @@ test("build environment and inspection separate platform builder/import readines
   const commands: string[][] = [];
   const builder = new BuildKitProjects(settings, async (command) => {
     commands.push(command.args);
+    if (command.executable === "wsl") return { stdout: command.args[6] === "info"
+      ? '{"os":"linux","architecture":"amd64","kernel":"WSL2"}'
+      : '{"Name":"default","Driver":"docker","Nodes":[{"Status":"running","Platforms":["linux/amd64"]}]}', stderr: "" };
     assert.deepEqual(command.args, ["buildx", "ls", "--format", "json", "--timeout", "5s"]);
     return { stdout: [
       { Name: "linux-team", Nodes: [{ Status: "running", Platforms: ["linux/amd64"] }] },
@@ -293,7 +313,9 @@ test("build environment and inspection separate platform builder/import readines
   assert.equal(environment.ready, false);
   assert.equal(environment.configuration.builders.windows, "windows-team");
   assert.equal(environment.configuration.linux.wslcSession, "my-session");
-  assert.equal(environment.platforms[0].build.name, "linux-team");
+  assert.equal(environment.platforms[0].build.name, "default");
+  assert.equal(environment.platforms[0].build.execution, "linux-wsl-docker");
+  assert.equal(environment.configuration.linux.dockerDistribution, "Ubuntu");
   assert.equal(environment.platforms[0].build.available, true);
   assert.equal(environment.platforms[0].import.available, false);
   assert.equal(environment.platforms[1].ready, true);
@@ -314,7 +336,7 @@ test("build environment and inspection separate platform builder/import readines
   assert.match(generated.plans[0].generatedDockerfile, /vcvars64.bat/);
   assert.equal(generated.plans.length, 1);
   assert.deepEqual((await store.read()).builds, []);
-  assert.ok(commands.every((args) => args[1] === "ls"));
+  assert.ok(commands.every((args) => args[1] === "ls" || (args[0] === "--distribution" && ["info", "buildx"].includes(args[6]!))));
 });
 
 test("imported Linux apps receive distinct available persisted ports while workers and Windows stay unpublished", async (t) => {
@@ -473,6 +495,67 @@ test("inventory remains available when a container stops or disappears during ad
   const removed = await (await request("/v1/deployments/race/containers?target=linux")).json();
   assert.equal(removed.runtimes[0].available, true);
   assert.deepEqual(removed.runtimes[0].containers, []);
+});
+
+test("adoption persists the existing identity without replacing it and enables deployment inventory and lifecycle", async (t) => {
+  const { runtime, request, complete, store, directory } = await fixture(t);
+  runtime.windowsDockerContext = "selected-windows";
+  const existing: ContainerView = {
+    id: "c".repeat(64), name: "external-app", platform: "windows", image: "app:local",
+    managed: false, running: true, state: "running", health: null
+  };
+  runtime.containers.set(existing.name, existing);
+  const adopted = await request("/v1/deployments/adopt", "POST", { id: "adopted", platform: "windows", containerId: existing.id });
+  assert.equal(adopted.status, 201);
+  assert.equal((await adopted.json()).instances.windows.adopted.id, existing.id);
+  const persisted = JSON.parse(await readFile(join(directory, "management.json"), "utf8"));
+  assert.equal(persisted.deployments[0].instances.windows.adopted.id, existing.id);
+  assert.deepEqual(runtime.calls, []);
+  const inventory = await (await request("/v1/containers?target=windows")).json();
+  assert.equal(inventory.runtimes[0].containers[0].managed, true);
+  assert.equal(inventory.runtimes[0].containers[0].deploymentId, "adopted");
+  assert.equal((await request("/v1/deployments/adopt", "POST", { id: "duplicate", platform: "windows", containerId: existing.id })).status, 409);
+  assert.equal((await complete(await request("/v1/deployments/adopted/stop", "POST", { target: "windows" }))).status, "succeeded");
+  assert.equal(existing.running, false);
+  assert.equal((await complete(await request("/v1/deployments/adopted/start", "POST", { target: "windows" }))).status, "succeeded");
+  assert.equal(existing.running, true);
+  assert.equal((await complete(await request("/v1/deployments/adopted/restart", "POST", { target: "windows" }))).status, "succeeded");
+  assert.equal(runtime.containers.has(existing.name), false);
+  assert.equal((await store.read()).deployments[0]?.instances.windows?.adopted, undefined);
+  assert.equal(runtime.containers.size, 1);
+  assert.equal((await complete(await request("/v1/deployments/adopted?target=windows", "DELETE"))).status, "succeeded");
+  assert.equal(runtime.containers.size, 0);
+});
+
+test("legacy Windows deployments are preserved and blocked rather than treated as Docker containers", async (t) => {
+  const { runtime, request, complete, store } = await fixture(t);
+  await complete(await request("/v1/deployments", "POST", { id: "legacy", target: "both", profile: "demo" }));
+  runtime.windowsDockerContext = "selected-windows";
+  runtime.calls.length = 0;
+  for (const action of ["start", "stop", "restart"]) {
+    const response = await request(`/v1/deployments/legacy/${action}`, "POST", { target: "windows" });
+    assert.equal(response.status, 409);
+    assert.equal((await response.json()).code, "runtime_migration_required");
+  }
+  assert.equal((await request("/v1/deployments/legacy?target=windows", "DELETE")).status, 409);
+  assert.equal((await request("/v1/deployments/legacy", "PATCH", { target: "windows", profile: "next" })).status, 409);
+  const inventory = await (await request("/v1/deployments/legacy/containers?target=windows")).json();
+  assert.equal(inventory.runtimes[0].error.code, "runtime_migration_required");
+  assert.deepEqual(runtime.calls, []);
+  assert.ok((await store.read()).deployments.find((entry) => entry.id === "legacy")?.instances.windows);
+  assert.equal((await complete(await request("/v1/deployments/legacy/stop", "POST", { target: "linux" }))).status, "succeeded");
+});
+
+test("new Windows deployments persist their Docker context and reject later context switches", async (t) => {
+  const { runtime, request, complete, store } = await fixture(t);
+  runtime.windowsDockerContext = "selected-windows";
+  await complete(await request("/v1/deployments", "POST", { id: "docker", target: "windows", profile: "demo" }));
+  assert.equal((await store.read()).deployments[0]?.instances.windows?.windowsDockerContext, "selected-windows");
+  assert.equal((await complete(await request("/v1/deployments/docker/stop", "POST", { target: "windows" }))).status, "succeeded");
+  runtime.windowsDockerContext = "different-engine";
+  runtime.calls.length = 0;
+  assert.equal((await request("/v1/deployments/docker/restart", "POST", { target: "windows" })).status, 409);
+  assert.deepEqual(runtime.calls, []);
 });
 
 test("existing custom deployments retain image configuration, pinned IDs, and lifecycle controls", async (t) => {

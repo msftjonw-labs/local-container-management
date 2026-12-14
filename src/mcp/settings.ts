@@ -63,21 +63,19 @@ type PowerShellRunner = (file: string, args: string[], options: { env: NodeJS.Pr
 const execute = promisify(execFile) as PowerShellRunner;
 
 // Paths travel through environment variables, never through interpolated script text.
-const elevatedLaunchScript = "$ErrorActionPreference = 'Stop'; " +
+const launchScript = "$ErrorActionPreference = 'Stop'; " +
   "Start-Process -FilePath $env:LCM_EXECUTABLE -ArgumentList ('--settings \"' + $env:LCM_SETTINGS + '\"') " +
-  "-Verb RunAs -WindowStyle Hidden";
+  "-WindowStyle Hidden";
 
-export async function launchElevated(path: string, settingsPath: string, run: PowerShellRunner = execute): Promise<void> {
+export async function launchExecutable(path: string, settingsPath: string, run: PowerShellRunner = execute): Promise<void> {
   const powershell = win32.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   try {
-    // Start-Process -Verb RunAs shows the Windows UAC consent prompt; it fails if consent is declined.
-    await run(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", elevatedLaunchScript], {
+    await run(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", launchScript], {
       env: { ...process.env, LCM_EXECUTABLE: path, LCM_SETTINGS: settingsPath },
       windowsHide: true, timeout: 120_000
     });
   } catch {
-    throw new Error("Administrator consent was declined or LocalContainerManagement.exe could not be elevated. " +
-      "Approve the UAC prompt, or start LocalContainerManagement.exe as administrator.");
+    throw new Error("LocalContainerManagement.exe could not be started under the current Windows account. Check the executable, settings and data-directory permissions.");
   }
 }
 
@@ -93,7 +91,7 @@ const runtime: AutoStartRuntime = {
   },
   async startExecutable(path, settingsPath) {
     await access(path);
-    await launchElevated(path, settingsPath);
+    await launchExecutable(path, settingsPath);
   }
 };
 

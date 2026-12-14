@@ -8,6 +8,7 @@ const manager = "12345678-1234-4234-8234-123456789012";
 const secret = "application-secret-not-for-api-responses";
 const config = configuration.parse({
   namespace: "owned",
+  windowsDockerContext: "owned",
   profiles: {
     demo: {
       linux: { image: "app-linux:local", environment: { Api__Key: "APP_KEY" } },
@@ -20,20 +21,49 @@ test("configuration supports an empty profile catalog", () => {
   assert.deepEqual(configuration.parse({}).profiles, {});
 });
 
+test("Windows commands reject non-Windows engines before touching their containers", async () => {
+  for (const metadata of [
+    { OSType: "linux", Architecture: "x86_64" },
+    { OSType: "windows", Architecture: "arm64" }
+  ]) {
+    const commands: Command[] = [];
+    const runtime = new CliRuntime(config, async (command) => {
+      commands.push(command);
+      return { stdout: JSON.stringify(metadata), stderr: "" };
+    });
+    await assert.rejects(runtime.create("windows", manager, "demo", { profile: "demo" }), { code: "incompatible_runtime" });
+    assert.deepEqual(commands.map((command) => command.args), [["--context", "owned", "info", "--format", "json"]]);
+  }
+});
+
+test("Windows verifies the selected context again if its engine changes between requests", async () => {
+  let os = "windows";
+  const commands: Command[] = [];
+  const runtime = new CliRuntime(config, async (command) => {
+    commands.push(command);
+    return { stdout: command.args.includes("info") ? JSON.stringify({ OSType: os, Architecture: "amd64" }) : "", stderr: "" };
+  });
+  await runtime.probe("windows");
+  os = "linux";
+  await assert.rejects(runtime.create("windows", manager, "demo", { profile: "demo" }), { code: "incompatible_runtime" });
+  assert.ok(commands.every((command) => !command.args.includes("run")));
+});
+
 test("runtime reachability uses the dedicated probe runner without enumerating containers", async () => {
   const commands: Command[] = [];
-  const runtime = new CliRuntime(configuration.parse({ namespace: "owned", wslcSession: "my-linux-session" }),
+  const runtime = new CliRuntime(configuration.parse({ windowsDockerContext: "owned", wslcSession: "my-linux-session" }),
     async () => { throw new Error("The unbounded runtime runner must not handle probes."); },
     {},
     async (command) => {
       commands.push(command);
-      return { stdout: "", stderr: "" };
+      return { stdout: command.args.includes("info") ? '{"OSType":"windows","Architecture":"x86_64"}' : "", stderr: "" };
     });
   await runtime.probe("linux");
   await runtime.probe("windows");
   assert.deepEqual(commands.map(({ executable, args }) => ({ executable, args })), [
     { executable: "wslc", args: ["--session", "my-linux-session", "images", "--format", "json"] },
-    { executable: "nerdctl", args: ["--namespace", "owned", "images", "--format", "json"] }
+    { executable: "docker", args: ["--context", "owned", "info", "--format", "json"] },
+    { executable: "docker", args: ["--context", "owned", "images", "--format", "json"] }
   ]);
 });
 
@@ -48,7 +78,7 @@ test("runtime errors give safe platform/account/session guidance while retaining
       error.message.includes("backend") && !error.message.includes(secret));
     await assert.rejects(runtime.list("windows", manager), (error: unknown) =>
       error instanceof ManagementError && error.code === code &&
-      error.message.includes("containerd") && error.message.includes("BuildKit") && !error.message.includes(secret));
+      error.message.includes("Docker Engine") && error.message.includes("permissions") && !error.message.includes(secret));
   }
 });
 
@@ -58,13 +88,14 @@ function fixture(owned = true, settings = config) {
   let running = true;
   const run: Runner = async (command) => {
     commands.push(command);
-    const windows = command.executable === "nerdctl";
+    const windows = command.executable === "docker";
     const platform = windows ? "windows" : "linux";
     const args = windows ? command.args.slice(2) : command.args;
     const name = containerName(manager, "demo", platform);
     let stdout = "";
     let stderr = "";
     switch (args[0]) {
+      case "info": stdout = '{"OSType":"windows","Architecture":"x86_64"}'; break;
       case "ps":
         stdout = exists ? `${JSON.stringify({ ID: "abc123", Names: name })}\n` : "";
         break;
@@ -76,7 +107,7 @@ function fixture(owned = true, settings = config) {
             "io.cross-platform.deployment": "demo"
           } },
           State: { Running: running, Status: running ? "running" : "exited" },
-          NetworkSettings: { Networks: {} }
+          NetworkSettings: { Networks: { nat: { IPAddress: "172.20.1.23" } } }
         }]);
         break;
       case "run": exists = true; break;
@@ -111,7 +142,7 @@ test("runtime commands use approved images, loopback-only Linux ports and Hyper-
   await windowsFixture.runtime.create("windows", manager, "demo", { profile: "demo" });
   const windows = windowsFixture.commands.find((command) => command.args.includes("run"));
   assert.ok(windows);
-  assert.deepEqual(windows.args.slice(0, 2), ["--namespace", "owned"]);
+  assert.deepEqual(windows.args.slice(0, 2), ["--context", "owned"]);
   assert.equal(windows.args[windows.args.indexOf("--isolation") + 1], "hyperv");
   assert.ok(!windows.args.includes("--publish"));
   assert.ok(windows.args.includes(`${containerName(manager, "demo", "windows")}-data:C:\\data`));
@@ -125,6 +156,7 @@ test("inventory normalizes NDJSON and array output without returning environment
   assert.equal(container?.deploymentId, "demo");
   assert.ok(!JSON.stringify(container).includes(secret));
   const arrayRuntime = new CliRuntime(config, async (command) => {
+    if (command.args.includes("info")) return { stdout: '{"OSType":"windows","Architecture":"amd64"}', stderr: "" };
     assert.ok(command.args.includes("ps"));
     return { stdout: "[]", stderr: "" };
   });
@@ -148,11 +180,11 @@ test("mutation rejects unowned containers and delete never requests volume remov
   assert.ok(mutations.every((command) => !command.args.includes("--volumes") && !command.args.includes("-v")));
 });
 
-test("Windows endpoint discovery handles empty nerdctl network settings and logs redact profile secrets", async () => {
+test("Windows endpoint discovery uses Docker network inspection and logs redact profile secrets", async () => {
   const { runtime, setExists, commands } = fixture();
   setExists(true);
   assert.equal(await runtime.address("windows", manager, "demo", { profile: "demo" }), "http://172.20.1.23:8080");
-  assert.ok(commands.some((command) => command.args.includes("exec")));
+  assert.ok(!commands.some((command) => command.args.includes("exec")));
   const logs = await runtime.logs("windows", manager, "demo", 25);
   assert.ok(!logs.includes(secret));
   assert.equal(logs.split("[REDACTED]").length, 3);
@@ -168,6 +200,7 @@ test("preflight rejects missing environment values and missing images without st
   await assert.rejects(runtime.validate("linux", { profile: "demo" }), { code: "missing_environment" });
   assert.equal(commands.length, 0);
   const imageRuntime = new CliRuntime(config, async (command) => {
+    if (command.args.includes("info")) return { stdout: '{"OSType":"windows","Architecture":"amd64"}', stderr: "" };
     commands.push(command);
     throw new Error("image unavailable");
   }, { APP_KEY: secret });
@@ -185,6 +218,7 @@ test("local image listing handles runtime formats and removes untagged and dupli
   ];
   for (const platform of ["linux", "windows"] as const) {
     const runtime = new CliRuntime(config, async (command) => {
+      if (command.args.includes("info")) return { stdout: '{"OSType":"windows","Architecture":"amd64"}', stderr: "" };
       assert.deepEqual(command.args.slice(platform === "windows" ? 2 : 0), ["images", "--format", "json"]);
       return { stdout: platform === "linux" ? rows.map((row) => JSON.stringify(row)).join("\n") : JSON.stringify(rows), stderr: "" };
     });
@@ -242,6 +276,101 @@ test("generic Windows images keep Hyper-V isolation and need no Node executable 
   assert.ok(run.args.includes("hyperv"));
   assert.ok(!run.args.includes("--volume"));
   assert.ok(!commands.some((command) => command.args.includes("exec")));
+});
+
+function adoptionFixture(hostOverrides: Record<string, unknown> = {}, platform: "linux" | "windows" = "windows") {
+  const commands: Command[] = [];
+  const labels: Record<string, string> = {};
+  const mounts: unknown[] = [];
+  const snapshot = {
+    Id: "c".repeat(64), Name: "/external-app", Image: `sha256:${"a".repeat(64)}`,
+    Config: { Image: "app:local", Cmd: ["app.exe"], Env: ["MODE=test"], Labels: labels, ExposedPorts: { "8080/tcp": {} } },
+    State: { Running: true, Status: "running" }, Mounts: mounts,
+    HostConfig: {
+      NetworkMode: platform === "windows" ? "nat" : "bridge", Isolation: platform === "windows" ? "hyperv" : "", Runtime: platform === "windows" ? "io.containerd.runhcs.v1" : "runc",
+      RestartPolicy: { Name: "on-failure", MaximumRetryCount: 3 },
+      PortBindings: { "8080/tcp": [{ HostIp: "", HostPort: "18081" }] }, ...hostOverrides
+    }
+  };
+  const containerConfig: Record<string, unknown> = snapshot.Config;
+  const containerSnapshot: Record<string, unknown> = snapshot;
+  const hostConfig: Record<string, unknown> = snapshot.HostConfig;
+  const imageConfig: Record<string, unknown> = { ...snapshot.Config };
+  const runtime = new CliRuntime(config, async (command) => {
+    commands.push(command);
+    const args = command.executable === "docker" ? command.args.slice(2) : command.args;
+    if (command.args.includes("info")) return { stdout: '{"OSType":"windows","Architecture":"amd64"}', stderr: "" };
+    if (args[0] === "image") return { stdout: JSON.stringify([{ Os: platform, Architecture: "amd64", Config: imageConfig }]), stderr: "" };
+    if (args[0] === "ps") return { stdout: JSON.stringify([{ ID: snapshot.Id, Names: "external-app" }]), stderr: "" };
+    if (args[0] === "inspect") return { stdout: JSON.stringify([snapshot]), stderr: "" };
+    return { stdout: "", stderr: "" };
+  });
+  return { runtime, snapshot, commands, containerConfig, imageConfig, containerSnapshot, hostConfig };
+}
+
+test("Linux adoption accepts missing, null and empty default stop signals without modifying containers", async () => {
+  for (const containerSignal of [undefined, null, ""]) {
+    for (const imageSignal of [undefined, null, ""]) {
+      const { runtime, snapshot, commands, containerConfig, imageConfig } = adoptionFixture({}, "linux");
+      containerConfig.StopSignal = containerSignal;
+      imageConfig.StopSignal = imageSignal;
+      assert.equal((await runtime.adopt("linux", snapshot.Id)).adopted?.id, snapshot.Id);
+      assert.ok(commands.every((command) => ["inspect", "image"].includes(command.args[0]!)));
+    }
+  }
+});
+
+test("Linux adoption still rejects explicit stop-signal overrides", async () => {
+  for (const [containerSignal, imageSignal] of [["SIGINT", ""], [null, "SIGQUIT"], ["SIGINT", "SIGTERM"]]) {
+    const { runtime, snapshot, containerConfig, imageConfig } = adoptionFixture({}, "linux");
+    containerConfig.StopSignal = containerSignal;
+    imageConfig.StopSignal = imageSignal;
+    await assert.rejects(runtime.adopt("linux", snapshot.Id), (error: unknown) =>
+      error instanceof ManagementError && error.code === "unsupported_container_configuration" && error.message.includes("Config.StopSignal"));
+  }
+});
+
+test("Linux adoption preserves WSLc top-level published ports when container exposed-port metadata is omitted", async () => {
+  const { runtime, snapshot, commands, containerConfig, imageConfig, containerSnapshot, hostConfig } = adoptionFixture({}, "linux");
+  containerConfig.StopSignal = null;
+  imageConfig.StopSignal = "";
+  delete containerConfig.ExposedPorts;
+  delete hostConfig.PortBindings;
+  containerSnapshot.Ports = { "8080/tcp": [{ HostIp: "127.0.0.1", HostPort: "18080" }] };
+  const instance = await runtime.adopt("linux", snapshot.Id);
+  assert.equal(instance.custom?.containerPort, 8080);
+  assert.equal(instance.hostPort, 18080);
+  assert.deepEqual(instance.runtimeOptions?.publish, [{ hostIp: "127.0.0.1", hostPort: 18080, containerPort: 8080 }]);
+  await runtime.create("linux", manager, "adopted", { ...instance, adopted: undefined });
+  assert.ok(commands.find((command) => command.args[0] === "run")?.args.includes("127.0.0.1:18080:8080"));
+});
+
+test("adoption snapshots the existing identity without mutations and preserves ports, environment and restart policy on recreation", async () => {
+  const { runtime, commands, snapshot } = adoptionFixture();
+  const instance = await runtime.adopt("windows", snapshot.Id);
+  assert.deepEqual(instance.adopted, { id: snapshot.Id, name: "external-app" });
+  assert.ok(commands.every((command) => ["info", "inspect", "image"].includes(command.args[2]!)));
+  await runtime.stop("windows", manager, "adopted", instance);
+  assert.ok(commands.some((command) => command.args[2] === "stop" && command.args[3] === snapshot.Id));
+  await runtime.create("windows", manager, "adopted", { ...instance, adopted: undefined });
+  const run = commands.find((command) => command.args[2] === "run")!;
+  assert.ok(run.args.includes("18081:8080"));
+  assert.ok(run.args.includes("MODE=test"));
+  assert.ok(run.args.includes("on-failure:3"));
+  assert.equal(run.args.at(-1), snapshot.Image);
+  snapshot.Id = "d".repeat(64);
+  await assert.rejects(runtime.stop("windows", manager, "adopted", instance), { code: "ownership_conflict" });
+  assert.equal(commands.filter((command) => command.args[2] === "stop").length, 1);
+});
+
+test("adoption refuses existing ownership, mounts and runtime overrides instead of losing configuration", async () => {
+  for (const kind of ["labels", "mounts", "privileged"] as const) {
+    const { runtime, snapshot, commands } = adoptionFixture(kind === "privileged" ? { Privileged: true } : {});
+    if (kind === "labels") snapshot.Config.Labels["io.cross-platform.management"] = "another-manager";
+    if (kind === "mounts") snapshot.Mounts.push({ Type: "volume", Name: "existing-data" });
+    await assert.rejects(runtime.adopt("windows", snapshot.Id), { code: kind === "labels" ? "ownership_conflict" : "unsupported_container_configuration" });
+    assert.ok(!commands.some((command) => ["run", "stop", "rm"].includes(command.args[2]!)));
+  }
 });
 
 test("readiness waits for HTTP success and reports an explicit health timeout", async (t) => {

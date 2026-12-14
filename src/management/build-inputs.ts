@@ -13,10 +13,14 @@ async function optionalText(file: string): Promise<string | undefined> {
   }
 }
 
+export async function readDockerfileIgnoreRules(directory: string, file: string): Promise<string> {
+  return await optionalText(`${file}.dockerignore`) ?? await optionalText(join(directory, ".dockerignore")) ?? "";
+}
+
 export async function inspectDockerfileInputs(directory: string, file: string) {
   if ((await stat(file)).size > 1024 * 1024) throw new ManagementError(400, "invalid_dockerfile", "Dockerfile exceeds the 1 MiB inspection limit.");
   const dockerfile = DockerfileParser.parse(await readFile(file, "utf8"));
-  const rules = await optionalText(`${file}.dockerignore`) ?? await optionalText(join(directory, ".dockerignore")) ?? "";
+  const rules = await readDockerfileIgnoreRules(directory, file);
   const matcher = ignore.default().add(rules);
   const missing: string[] = [];
   const unresolved: string[] = [];

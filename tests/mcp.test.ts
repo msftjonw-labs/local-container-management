@@ -12,7 +12,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { LcmClient, LcmClientError, readMcpSettings } from "../src/mcp/client.ts";
 import { createLcmMcpServer } from "../src/mcp/server.ts";
-import { createAutoStartHandler, launchElevated, loadMcpSettings } from "../src/mcp/settings.ts";
+import { createAutoStartHandler, launchExecutable, loadMcpSettings } from "../src/mcp/settings.ts";
 import { credentials } from "../src/management/executable-settings.ts";
 
 const apiKey = "mcp-test-key-with-at-least-32-characters";
@@ -72,6 +72,21 @@ async function fixture(t: TestContext, handler: (request: IncomingMessage, respo
   await client.connect(clientTransport);
   return { client, config };
 }
+
+test("MCP discovery allows cold WSL startup without extending ordinary request deadlines", async (t) => {
+  const deadlines: number[] = [];
+  t.mock.method(AbortSignal, "timeout", (milliseconds: number) => {
+    deadlines.push(milliseconds);
+    return new AbortController().signal;
+  });
+  const client = new LcmClient(readMcpSettings({ Management__ApiKey: apiKey }), async () =>
+    new Response("{}", { headers: { "Content-Type": "application/json" } }));
+  const signal = new AbortController().signal;
+  await client.request("/v1/build-environment?target=linux", signal);
+  await client.request("/v1/projects/inspect", signal, "POST", { projectDirectory: "C:\\project" });
+  await client.request("/v1/deployments", signal);
+  assert.deepEqual(deadlines, [150_000, 150_000, 15_000]);
+});
 
 test("MCP settings require a secret and restrict requests to loopback origins", () => {
   for (const url of [
@@ -155,26 +170,26 @@ test("MCP auto-start launches the executable, then waits for health", async () =
   }]);
 });
 
-test("MCP auto-start requests UAC elevation with paths passed as environment values", async () => {
+test("MCP auto-start runs as the current user with paths passed as environment values", async () => {
   const calls: { args: string[]; env: NodeJS.ProcessEnv }[] = [];
   const executablePath = "C:\\Program Files\\LCM\\LocalContainerManagement.exe";
   const settingsPath = "C:\\LCM Data\\settings $(calc).json";
-  await launchElevated(executablePath, settingsPath, async (_file, args, options) => {
+  await launchExecutable(executablePath, settingsPath, async (_file, args, options) => {
     calls.push({ args, env: options.env });
     return undefined;
   });
   assert.equal(calls.length, 1);
   const script = calls[0]!.args.at(-1)!;
-  assert.match(script, /-Verb RunAs/);
+  assert.doesNotMatch(script, /-Verb|RunAs/);
   assert.equal(script.includes(executablePath) || script.includes(settingsPath), false);
   assert.equal(calls[0]!.env.LCM_EXECUTABLE, executablePath);
   assert.equal(calls[0]!.env.LCM_SETTINGS, settingsPath);
 });
 
-test("MCP auto-start reports declined UAC consent without leaking process output", async () => {
-  await assert.rejects(launchElevated("C:\\LCM\\LocalContainerManagement.exe", "C:\\LCM\\settings.json", async () => {
+test("MCP auto-start reports current-account launch failures without leaking process output", async () => {
+  await assert.rejects(launchExecutable("C:\\LCM\\LocalContainerManagement.exe", "C:\\LCM\\settings.json", async () => {
     throw new Error("The operation was canceled by the user.");
-  }), (error: unknown) => error instanceof Error && /consent was declined/.test(error.message) &&
+  }), (error: unknown) => error instanceof Error && /current Windows account/.test(error.message) &&
     !error.message.includes("canceled"));
 });
 
@@ -297,6 +312,9 @@ test("MCP builds poll build history, not deployment operations, and return parti
     results: [
       { platform: "linux", status: "succeeded", stage: "ready" },
       { platform: "windows", status: "failed", stage: "failed",
+        failureStage: "building",
+        diagnostics: [{ phase: "build-export", command: "docker buildx build", timestamp: new Date().toISOString(),
+          durationMs: 20, outcome: "failed", exitCode: 1, output: "error CS0246: Type missing", truncated: false }],
         error: { code: "builder_unavailable", message: "Windows builder is unavailable." } }
     ]
   };

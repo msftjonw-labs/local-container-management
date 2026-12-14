@@ -6,9 +6,9 @@
   Default mode only reports status and exits non-zero when a required prerequisite is missing.
   -Install performs the idempotent steps that need no version decisions: it installs or updates
   WSL (which ships wslc.exe) and enables the Containers and Hyper-V optional features.
-  Containerd, nerdctl and the Windows CNI plugins are installed only through a containers-toolkit
-  module you point to with -ContainersToolkitPath and -ContainerdVersion, because those versions are
-  an operator decision. BuildKit builders are operator-specific and are never created here.
+  Windows management uses an existing Windows Docker Engine context selected with -WindowsDockerContext.
+  Docker Engine installation, endpoint permissions and builders are operator decisions and are never
+  configured here. Optional legacy containers-toolkit installation parameters remain available.
   Run -Install from an elevated PowerShell. Restart Windows if the script reports a reboot is needed.
 
 .EXAMPLE
@@ -24,7 +24,7 @@ param(
   [string]$ContainerdInstallPath = 'C:\Program Files\containerd',
   [string]$BuildkitVersion,
   [string]$BuildkitInstallPath = 'C:\Program Files\buildkit',
-  [string]$Namespace = 'cross-platform-api'
+  [string]$WindowsDockerContext = 'default'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -88,7 +88,7 @@ Write-Check "WSL $minimumWslVersion or later" ($null -ne $wslVersion -and $wslVe
 $wslc = Get-Command wslc.exe -ErrorAction SilentlyContinue
 Write-Check 'wslc.exe (Linux containers)' ($null -ne $wslc) 'Included with WSL 2.9.3 or later.'
 
-# Windows containers: containerd, nerdctl and the nat network.
+# Optional legacy/standalone tooling, not the Windows management runtime.
 if ($Install -and $ContainersToolkitPath) {
   if (-not (Test-Path -LiteralPath $ContainersToolkitPath -PathType Leaf)) {
     throw "containers-toolkit module not found: $ContainersToolkitPath"
@@ -107,24 +107,8 @@ if ($Install -and $ContainersToolkitPath) {
   }
 }
 elseif ($Install) {
-  Write-Host '[SKIP]    containerd, nerdctl and BuildKit - pass -ContainersToolkitPath to install them.'
+  Write-Host '[INFO]    Docker Engine and builders must already be configured by the operator.'
 }
-
-$containerd = Get-Service -Name containerd -ErrorAction SilentlyContinue
-Write-Check 'containerd service (Windows containers)' ($null -ne $containerd -and $containerd.Status -eq 'Running') `
-  'Install with containers-toolkit, register with containerd --register-service, then Start-Service containerd.'
-
-$nerdctl = Get-Command nerdctl.exe -ErrorAction SilentlyContinue
-Write-Check 'nerdctl.exe (Windows containers)' ($null -ne $nerdctl) 'Install with containers-toolkit and add it to PATH.'
-if ($nerdctl) {
-  nerdctl.exe --namespace $Namespace version *> $null
-  Write-Check "nerdctl can reach containerd (namespace $Namespace)" ($LASTEXITCODE -eq 0) `
-    'Check the containerd service and its named pipe.'
-}
-
-$buildkitd = Get-Service -Name buildkitd -ErrorAction SilentlyContinue
-Write-Check 'buildkitd service (build_project, Windows images)' ($null -ne $buildkitd -and $buildkitd.Status -eq 'Running') `
-  'Install with -BuildkitVersion, which registers and starts buildkitd. Then wire it to a buildx builder.'
 
 if (Get-Command Get-HnsNetwork -ErrorAction SilentlyContinue) {
   $nat = Get-HnsNetwork | Where-Object { $_.Name -eq 'nat' }
@@ -133,15 +117,17 @@ if (Get-Command Get-HnsNetwork -ErrorAction SilentlyContinue) {
   Write-Host '[INFO]    HNS module not available; verify the nat network manually.'
 }
 
-# Docker CLI with Buildx is needed only for build_project; builders are configured by the operator.
 $docker = Get-Command docker.exe -ErrorAction SilentlyContinue
+Write-Check 'Docker CLI (Windows containers)' ($null -ne $docker) 'Install Docker CLI and configure a Windows Docker Engine context.'
 if ($docker) {
+  $engine = docker.exe --context $WindowsDockerContext info --format '{{.OSType}}/{{.Architecture}}' 2>$null
+  Write-Check "Windows Docker Engine (context $WindowsDockerContext)" `
+    ($LASTEXITCODE -eq 0 -and $engine -match '^windows/(amd64|x86_64)$') `
+    'Requires Windows-container mode and endpoint access for the account running LCM; VS Code need not be elevated.'
   docker.exe buildx version *> $null
   $buildx = $LASTEXITCODE -eq 0
   Write-Check 'Docker Buildx (build_project)' $buildx 'Install Docker CLI with the buildx plugin.'
   if ($buildx) { Write-Host '[INFO]    Builders:'; docker.exe buildx ls | Out-Host }
-} else {
-  Write-Host '[INFO]    docker.exe not found; needed only for build_project (Docker Buildx builders).'
 }
 
 Write-Host ''

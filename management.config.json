@@ -1,6 +1,9 @@
 {
   "namespace": "cross-platform-api",
   "wslcSession": "wslc-cli-jonw",
+  "windowsDockerContext": "lcm-windows",
+  "linuxDockerDistribution": "Ubuntu",
+  "builders": {},
   "commandTimeoutMs": 120000,
   "healthTimeoutMs": 30000,
   "profiles": {}

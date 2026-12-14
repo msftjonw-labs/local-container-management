@@ -66,11 +66,12 @@ export class LcmClient {
   }
 
   private async send(path: string, signal: AbortSignal, method = "GET", body?: unknown): Promise<unknown> {
+    const discovery = path.split("?")[0] === "/v1/build-environment" || path === "/v1/projects/inspect";
     const response = await this.fetcher(`${this.config.baseUrl}${path}`, {
       method,
       headers: { "X-Api-Key": this.config.apiKey, "Content-Type": "application/json" },
       redirect: "error",
-      signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(discovery ? 150_000 : 15_000)]),
       ...(body === undefined ? {} : { body: JSON.stringify(body) })
     });
     const value: unknown = await response.json();

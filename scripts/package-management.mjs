@@ -75,7 +75,7 @@ async function main() {
     const verifiedResources = NtExecutableResource.from(NtExecutable.from(binary));
     const manifest = verifiedResources.entries.find((entry) => entry.type === 24 && entry.id === 1);
     assert.ok(manifest);
-    assert.match(Buffer.from(manifest.bin).toString("utf8"), /level="requireAdministrator"/);
+    assert.match(Buffer.from(manifest.bin).toString("utf8"), /level="asInvoker"/);
     assert.ok(verifiedResources.entries.some((entry) => entry.type === 10 && entry.id === "NODE_SEA_BLOB"));
     assert.ok(binary.includes(Buffer.from(`${fuse}:1`)), "SEA activation fuse was lost.");
 
@@ -99,8 +99,8 @@ async function main() {
     const sha256 = createHash("sha256").update(binary).digest("hex");
     await writeFile(join(output, "LocalContainerManagement.exe.sha256"), `${sha256}  LocalContainerManagement.exe\n`);
     console.info(`Built ${join(output, "LocalContainerManagement.exe")} (${binary.length} bytes).`);
-    console.info("Embedded dashboard smoke-test and requireAdministrator manifest verification passed.");
-    console.info("The executable is unsigned. Launching it requests Windows administrator consent.");
+    console.info("Embedded dashboard smoke-test and asInvoker manifest verification passed.");
+    console.info("The executable is unsigned and runs with the launching account's permissions.");
   } finally {
     await rm(work, { recursive: true, force: true });
   }

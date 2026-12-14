@@ -24,6 +24,8 @@ const customImage = z.strictObject({
 });
 export const configuration = z.strictObject({
   namespace: identifier.default("cross-platform-api"),
+  windowsDockerContext: builderName.default("default"),
+  linuxDockerDistribution: builderName.default("Ubuntu"),
   wslcSession: identifier.optional(),
   commandTimeoutMs: z.number().int().min(1000).max(600_000).default(120_000),
   healthTimeoutMs: z.number().int().min(1000).max(120_000).default(30_000),
@@ -53,9 +55,26 @@ export const updateDeployment = z.strictObject({
 export const targetRequest = z.strictObject({ target });
 export type CreateDeployment = z.infer<typeof createDeployment>;
 export type UpdateDeployment = z.infer<typeof updateDeployment>;
+export const adoptDeployment = z.strictObject({
+  id: identifier,
+  platform,
+  containerId: z.string().regex(/^[a-f0-9]{64}$/)
+});
+export type AdoptDeployment = z.infer<typeof adoptDeployment>;
 export type Action = "create" | "update" | "delete" | "start" | "stop" | "restart";
 
 export const instance = z.strictObject({
+  adopted: z.strictObject({ id: z.string().regex(/^[a-f0-9]{64}$/), name: z.string().min(1).max(255) }).optional(),
+  runtimeOptions: z.strictObject({
+    publish: z.array(z.strictObject({
+      hostIp: z.union([z.ipv4(), z.literal("")]),
+      hostPort: z.number().int().min(1).max(65535),
+      containerPort: z.number().int().min(1).max(65535)
+    })),
+    restart: z.enum(["no", "always", "unless-stopped", "on-failure"]),
+    maximumRetryCount: z.number().int().min(0)
+  }).optional(),
+  windowsDockerContext: builderName.optional(),
   profile: identifier.optional(),
   catalogId: identifier.optional(),
   custom: customImage.extend({ resolvedImage: z.string().regex(/^sha256:[a-f0-9]{64}$/).optional() }).optional(),
@@ -115,13 +134,27 @@ export const inspectProject = z.strictObject({
 export type InspectProject = z.infer<typeof inspectProject>;
 export const buildProject = inspectProject.safeExtend({ id: identifier, target });
 export type BuildProject = z.infer<typeof buildProject>;
+export const buildDiagnostic = z.strictObject({
+  phase: z.enum(["builder", "build-export", "import", "validation"]),
+  command: z.string().max(100),
+  builder: builderName.optional(),
+  timestamp: z.iso.datetime(),
+  durationMs: z.number().int().nonnegative(),
+  outcome: z.enum(["succeeded", "failed", "timed-out"]),
+  exitCode: z.number().int().nullable(),
+  output: z.string().max(32768),
+  truncated: z.boolean()
+});
+export type BuildDiagnostic = z.infer<typeof buildDiagnostic>;
 export const projectBuild = z.strictObject({
   id: z.uuid(), imageId: identifier, projectDirectory: z.string(), target,
   status: operation.shape.status, createdAt: z.iso.datetime(), finishedAt: z.iso.datetime().optional(),
   results: z.array(z.strictObject({
     platform, status: operationResult.shape.status,
     stage: z.enum(["queued", "building", "loading", "validating", "ready", "failed"]),
-    error: operationResult.shape.error
+    error: operationResult.shape.error,
+    diagnostics: z.array(buildDiagnostic).max(8).optional(),
+    failureStage: z.enum(["queued", "building", "loading", "validating"]).optional()
   })),
   input: buildProject
 });

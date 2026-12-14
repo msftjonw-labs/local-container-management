@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:net";
 import { ManagementError, platforms, publicError } from "./models.ts";
-import type { Action, BuildProject, Configuration, CreateDeployment, Deployment, ImportedImage, InspectProject, Instance, Operation, Platform, ProjectBuild, Target, UpdateDeployment } from "./models.ts";
+import type { Action, AdoptDeployment, BuildProject, Configuration, CreateDeployment, Deployment, ImportedImage, InspectProject, Instance, Operation, Platform, ProjectBuild, Target, UpdateDeployment } from "./models.ts";
 import { containerName } from "./runtime.ts";
 import type { ContainerView, Runtime } from "./runtime.ts";
 import { ManagementStore } from "./store.ts";
@@ -86,6 +86,30 @@ export class ManagementService {
     return deployment;
   }
 
+  async adopt(input: AdoptDeployment): Promise<Deployment> {
+    if (!this.accepting) throw new ManagementError(503, "service_unavailable", "The management service is stopping or requires recovery.");
+    if (!this.runtime.adopt) throw new ManagementError(503, "adoption_unavailable", "This runtime does not support container adoption.");
+    const snapshot = await this.runtime.adopt(input.platform, input.containerId);
+    if (!snapshot.adopted || snapshot.adopted.id !== input.containerId) throw new ManagementError(502, "runtime_output_invalid", "Runtime adoption did not return the selected container identity.");
+    const deployment = await this.store.change((state) => {
+      if (!this.accepting) throw new ManagementError(503, "service_unavailable", "The management service is stopping.");
+      if (state.deployments.some((entry) => entry.id === input.id)) throw new ManagementError(409, "deployment_exists", "Choose a new deployment ID for the adopted container.");
+      if (state.deployments.some((entry) => entry.instances[input.platform]?.adopted?.id === input.containerId)) {
+        throw new ManagementError(409, "container_already_managed", "This container is already registered with LCM.");
+      }
+      if (input.platform === "linux" && snapshot.hostPort !== undefined &&
+          state.deployments.some((entry) => entry.instances.linux?.hostPort === snapshot.hostPort)) {
+        throw new ManagementError(409, "port_reserved", "The adopted container's Linux host port is reserved by another deployment.");
+      }
+      const now = new Date().toISOString();
+      const deployment: Deployment = { id: input.id, createdAt: now, updatedAt: now, instances: { [input.platform]: snapshot } };
+      state.deployments.push(deployment);
+      return deployment;
+    });
+    this.events.record("info", "Existing container adopted without stopping or replacing it. Restart and image updates may recreate it.", input.id, input.platform);
+    return deployment;
+  }
+
   async operations(): Promise<Operation[]> {
     return (await this.store.read()).operations;
   }
@@ -134,10 +158,10 @@ export class ManagementService {
     return {
       version: lcmVersion, buildApiVersion, features: buildFeatures,
       configuration: { path: this.configurationPath ?? null, builders: this.config.builders,
-        linux: { wslcSession: this.config.wslcSession ?? null }, windows: { namespace: this.config.namespace } },
+        linux: { wslcSession: this.config.wslcSession ?? null, dockerDistribution: this.config.linuxDockerDistribution }, windows: { runtime: "docker", context: this.config.windowsDockerContext } },
       builders: environment.builders, ...(environment.error ? { error: environment.error } : {}),
       platforms: entries, ready: entries.every((entry) => entry.ready),
-      guidance: "Builder names are optional and selected by LCM. BuildKit compiles images; WSLc/nerdctl import and run them. Runtime availability does not imply builder availability. Inspection never proves a successful build."
+      guidance: "Linux builds default to the configured WSL2 distribution's Docker Engine and its default Buildx builder; explicit builder selections override that default. Windows Docker-driver contexts use legacy Docker build and image save. WSLc manages Linux containers; the configured Windows Docker context imports and runs Windows images. Runtime availability does not imply builder availability. Inspection never proves a successful build."
     };
   }
 
@@ -209,6 +233,14 @@ export class ManagementService {
             if (!result) throw new Error("Project build result is missing.");
             result.stage = stage;
           });
+        }, async (entry) => {
+          await this.store.change((state) => {
+            const result = state.builds.find((entry) => entry.id === build.id)?.results.find((entry) => entry.platform === platform);
+            if (!result) throw new Error("Project build result is missing.");
+            result.diagnostics ??= [];
+            result.diagnostics.push(entry);
+            result.diagnostics = result.diagnostics.slice(-8);
+          });
         });
       } catch (error) {
         failure = publicError(error);
@@ -219,6 +251,9 @@ export class ManagementService {
         const result = saved?.results.find((entry) => entry.platform === platform);
         if (!saved || !result) throw new Error("Project build result is missing.");
         result.status = failure ? "failed" : "succeeded";
+        if (failure && (result.stage === "queued" || result.stage === "building" || result.stage === "loading" || result.stage === "validating")) {
+          result.failureStage = result.stage;
+        }
         result.stage = failure ? "failed" : "ready";
         result.error = failure;
         if (image) {
@@ -244,13 +279,16 @@ export class ManagementService {
   }
 
   private instance(profileId: string, platform: Platform, previous?: Instance, hostPort?: number, imported?: ImportedImage): Instance {
+    const binding = platform === "windows" && this.runtime.windowsDockerContext
+      ? { windowsDockerContext: this.runtime.windowsDockerContext } : {};
+    const adopted = previous?.adopted ? { adopted: previous.adopted } : {};
     if (imported?.[platform]) {
       const custom = imported[platform];
       if (platform === "linux" && !custom.containerPort && hostPort !== undefined) {
         throw new ManagementError(400, "missing_container_port", "This imported image has no configured container port.");
       }
       const port = platform === "linux" && custom.containerPort ? hostPort ?? previous?.hostPort : undefined;
-      return { catalogId: profileId, custom, ...(port === undefined ? {} : { hostPort: port }) };
+      return { ...binding, ...adopted, catalogId: profileId, custom, ...(port === undefined ? {} : { hostPort: port }) };
     }
     const profile = this.config.profiles[profileId];
     if (!profile || !profile[platform]) {
@@ -258,8 +296,18 @@ export class ManagementService {
     }
     return {
       profile: profileId,
+      ...binding,
+      ...adopted,
       ...(platform === "linux" ? { hostPort: hostPort ?? previous?.hostPort ?? profile.linux?.hostPort } : {})
     };
+  }
+
+  private checkRuntime(platform: Platform, instance: Instance): void {
+    if (platform === "windows" && this.runtime.windowsDockerContext &&
+        instance.windowsDockerContext !== this.runtime.windowsDockerContext) {
+      throw new ManagementError(409, "runtime_migration_required",
+        "This Windows deployment belongs to the previous runtime/context. LCM will not migrate, delete or recreate its containers/volumes automatically. Preserve its data and create a new deployment ID after importing its image into the configured Docker context.");
+    }
   }
 
   create(input: CreateDeployment): Promise<Operation> {
@@ -297,10 +345,15 @@ export class ManagementService {
       if (!deployment) throw new ManagementError(404, "deployment_not_found", "Deployment does not exist.");
       for (const platform of selected) {
         const previous = deployment.instances[platform];
+        if (previous) this.checkRuntime(platform, previous);
         if (action === "create" || action === "update") {
           if (previous?.custom && !input?.profile) {
             if (input?.linuxHostPort !== undefined) {
               if (!previous.custom.containerPort) throw new ManagementError(400, "missing_container_port", "This custom image has no configured container port.");
+              if (previous.runtimeOptions) {
+                if (previous.runtimeOptions.publish.length !== 1) throw new ManagementError(400, "unsupported_port_update", "This adopted container requires exactly one existing port mapping to edit its Linux host port.");
+                previous.runtimeOptions.publish[0]!.hostPort = input.linuxHostPort;
+              }
               previous.hostPort = input.linuxHostPort;
             }
             continue;
@@ -363,6 +416,7 @@ export class ManagementService {
       try {
         const instance = deployment.instances[platform];
         if (!instance) throw new Error("Operation instance is missing.");
+        this.checkRuntime(platform, instance);
         if (["create", "update", "restart", "start"].includes(operation.action)) {
           this.events.record("info", instance.custom?.pull && !instance.custom.resolvedImage
             ? "Pulling and validating the selected image." : "Validating the selected image.", deployment.id, platform);
@@ -378,15 +432,23 @@ export class ManagementService {
         }
         if (["delete", "update", "restart"].includes(operation.action)) {
           this.events.record("info", "Removing the previous container if present.", deployment.id, platform);
-          await this.runtime.remove(platform, state.managerId, deployment.id);
+          await this.runtime.remove(platform, state.managerId, deployment.id, instance);
+          if (instance.adopted) {
+            delete instance.adopted;
+            await this.store.change((next) => {
+              const saved = next.deployments.find((entry) => entry.id === deployment.id)?.instances[platform];
+              if (!saved) throw new Error("Operation instance is missing.");
+              delete saved.adopted;
+            });
+          }
         }
         if (["create", "update", "restart"].includes(operation.action)) {
           this.events.record("info", "Creating the container.", deployment.id, platform);
           await this.runtime.create(platform, state.managerId, deployment.id, instance);
         } else if (operation.action === "start") {
-          await this.runtime.start(platform, state.managerId, deployment.id);
+          await this.runtime.start(platform, state.managerId, deployment.id, instance);
         } else if (operation.action === "stop") {
-          await this.runtime.stop(platform, state.managerId, deployment.id);
+          await this.runtime.stop(platform, state.managerId, deployment.id, instance);
         }
         if (!["delete", "stop"].includes(operation.action)) {
           this.events.record("info", "Checking container readiness.", deployment.id, platform);
@@ -428,19 +490,26 @@ export class ManagementService {
       try {
         let containers: ContainerView[];
         if (deployment) {
+          if (deployment.instances[platform]) this.checkRuntime(platform, deployment.instances[platform]);
           const existing = deployment.instances[platform]
-            ? await this.runtime.inspect(platform, containerName(state.managerId, deployment.id, platform), state.managerId)
+            ? await this.runtime.inspect(platform, containerName(state.managerId, deployment.id, platform, deployment.instances[platform]), state.managerId)
             : undefined;
           containers = existing ? [existing] : [];
         } else {
           containers = await this.runtime.list(platform, state.managerId);
         }
         const visible: ContainerView[] = [];
-        for (const container of containers) {
+        for (let container of containers) {
+          const adopted = state.deployments.find((entry) => {
+            const instance = entry.instances[platform];
+            return instance?.adopted?.id === container.id && instance.adopted.name === container.name &&
+              (platform !== "windows" || instance.windowsDockerContext === this.runtime.windowsDockerContext);
+          });
+          if (adopted) container = { ...container, managed: true, deploymentId: adopted.id };
           const tracked = state.deployments.find((entry) => entry.id === container.deploymentId);
           const instance = tracked?.instances[platform];
           if (container.managed && container.running && tracked && instance &&
-              container.name === containerName(state.managerId, tracked.id, platform)) {
+              container.name === containerName(state.managerId, tracked.id, platform, instance)) {
             try {
               container.url = await this.runtime.address(platform, state.managerId, tracked.id, instance);
             } catch (error) {
@@ -466,6 +535,7 @@ export class ManagementService {
   async logs(id: string, platform: Platform, tail: number): Promise<string> {
     const deployment = await this.deployment(id);
     if (!deployment.instances[platform]) throw new ManagementError(404, "platform_not_deployed", "Platform is not part of this deployment.");
+    this.checkRuntime(platform, deployment.instances[platform]);
     return this.runtime.logs(platform, (await this.store.read()).managerId, id, tail, deployment.instances[platform]);
   }
 

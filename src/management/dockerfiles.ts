@@ -74,25 +74,45 @@ function rustDockerfile(platform: Platform): string[] {
       'cp "$(cat /tmp/lcm-binaries)" /app/lcm-app',
     'CMD ["/app/lcm-app"]'
   ];
+  const install = [
+    "$ErrorActionPreference = 'Stop'",
+    "$installer = Start-Process -FilePath C:/vs_buildtools.exe -ArgumentList '--quiet --wait --norestart --nocache --installPath C:/BuildTools --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --remove Microsoft.VisualStudio.Component.Windows10SDK.10240 --remove Microsoft.VisualStudio.Component.Windows10SDK.10586 --remove Microsoft.VisualStudio.Component.Windows10SDK.14393 --remove Microsoft.VisualStudio.Component.Windows81SDK' -PassThru",
+    "try {",
+    "if (-not $installer.WaitForExit(1200000)) { Stop-Process -Id $installer.Id -Force; throw 'Build Tools installation exceeded 20 minutes' }",
+    "$installer.WaitForExit()",
+    "$installer.Refresh()",
+    "$code = $installer.ExitCode",
+    "if ($null -eq $code -or $code -notin @(0, 3010)) { throw ('Build Tools launcher failed: ' + $code) }",
+    "$required = @('C:/BuildTools/VC/Auxiliary/Build/vcvars64.bat', 'C:/BuildTools/VC/Tools/MSVC/*/bin/Hostx64/x64/cl.exe', 'C:/BuildTools/VC/Tools/MSVC/*/bin/Hostx64/x64/link.exe', 'C:/Program Files (x86)/Windows Kits/10/Lib/*/um/x64/kernel32.lib')",
+    "foreach ($path in $required) { if (-not (Test-Path -Path $path)) { throw ('Build Tools installation incomplete; missing ' + $path + '. A successful launcher exit does not prove installation succeeded.') } }",
+    "} finally {",
+    "$roots = @($env:TEMP, 'C:/Windows/Temp') | Select-Object -Unique",
+    "$logs = @(foreach ($root in $roots) { if (Test-Path -LiteralPath $root) { Get-ChildItem -LiteralPath $root -File -Filter dd_* | Where-Object { $_.Name -match '(bootstrapper|decompression|setup.*errors).*\\.(log|txt)$' } } })",
+    "$logs | Sort-Object LastWriteTime -Descending | Select-Object -First 4 | ForEach-Object { Write-Output ('Installer log: ' + $_.Name); Get-Content -LiteralPath $_.FullName -Tail 60 }",
+    "}"
+  ].join("\n");
   return [
     "# escape=`",
-    "FROM mcr.microsoft.com/dotnet/framework/runtime:4.8-windowsservercore-ltsc2022",
+    "FROM mcr.microsoft.com/dotnet/framework/runtime:4.8-windowsservercore-ltsc2022 AS build",
     windowsShell,
     "RUN curl -fSL https://aka.ms/vs/17/release/vs_buildtools.exe -o C:\\vs_buildtools.exe",
-    "RUN (start /w C:\\vs_buildtools.exe --quiet --wait --norestart --nocache --installPath C:\\BuildTools " +
-      "--add Microsoft.VisualStudio.Workload.VCTools --includeRecommended || IF \"%ERRORLEVEL%\"==\"3010\" EXIT 0)",
+    `RUN powershell -NoProfile -EncodedCommand ${Buffer.from(install, "utf16le").toString("base64")}`,
     "RUN del C:\\vs_buildtools.exe",
     "ENV CARGO_HOME=C:\\cargo RUSTUP_HOME=C:\\rustup",
-    "ENV PATH=\"C:\\cargo\\bin;${PATH}\"",
-    "RUN curl -fSL https://win.rustup.rs/x86_64 -o C:\\rustup-init.exe && " +
+    'ENV RUSTFLAGS="-C target-feature=+crt-static"',
+    "RUN C:\\Windows\\System32\\curl.exe -fSL https://win.rustup.rs/x86_64 -o C:\\rustup-init.exe && " +
       "C:\\rustup-init.exe -y --profile minimal --default-host x86_64-pc-windows-msvc --default-toolchain stable --no-modify-path && del C:\\rustup-init.exe",
     "WORKDIR C:/app",
     "COPY . .",
-    "RUN call C:\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat && cargo build --release --bins",
+    'RUN set "PATH=C:\\cargo\\bin;%PATH%" && call C:\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat && cargo build --release --bins',
     'RUN powershell -NoProfile -Command "$ErrorActionPreference = \'Stop\'; ' +
       '$bins = @(Get-ChildItem C:/app/target/release -Filter *.exe -File); ' +
       'if ($bins.Count -ne 1) { throw \'LCM requires one Rust binary; provide a Dockerfile for multi-binary projects.\' }; ' +
       'Copy-Item -LiteralPath $bins[0].FullName -Destination C:/app/lcm-app.exe"',
+    "FROM mcr.microsoft.com/windows/nanoserver:ltsc2022",
+    "WORKDIR C:/app",
+    "COPY --from=build C:/app/lcm-app.exe C:/app/lcm-app.exe",
+    "USER ContainerUser",
     'CMD ["C:\\\\app\\\\lcm-app.exe"]'
   ];
 }

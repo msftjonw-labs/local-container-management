@@ -34,10 +34,10 @@
         </label><label class="inline">State
           <select id="state-filter"><option value="">All states</option></select>
         </label></div></div>
-        <p class="muted">Manage deployments alongside their live container details and logs. Actions target only platforms shown by the filters. Other containers are read-only. Windows inventory uses the configured namespace.</p>
+        <p class="muted">Containers deployed through LCM MCP have the same operation buttons as dashboard deployments, without a separate registration step. Actions target only platforms shown by the filters. Windows inventory uses the configured Docker context.</p>
         <p class="muted">Updates and restarts recreate selected containers and cause downtime. Deleting containers retains their data volumes. Missing containers remain listed under their deployment so you can recreate them with Restart.</p>
         <div id="deployments"></div>
-        <div id="other-containers" hidden><h3>Other containers (read-only)</h3><div id="containers"></div></div>
+        <div id="containers"></div>
         <p id="inventory-empty" class="empty" hidden></p>
       </section>
       <section class="panel">

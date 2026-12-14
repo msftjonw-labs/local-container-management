@@ -6,7 +6,8 @@ import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { buildProject, configuration, ManagementError } from "../src/management/models.ts";
 import { BuildKitProjects, inspectLocalProject } from "../src/management/projects.ts";
-import type { Configuration } from "../src/management/models.ts";
+import type { BuildDiagnostic, Configuration } from "../src/management/models.ts";
+import { BuildCommandError } from "../src/management/build-diagnostics.ts";
 import type { Command, Runner } from "../src/management/runtime.ts";
 
 async function project(t: TestContext, files: Record<string, string> = {
@@ -29,7 +30,7 @@ function captureBuilds(config: Configuration, inventory = "", failBuild = false)
   const files: { path: string; text: string; ignore?: string }[] = [];
   const builder = new BuildKitProjects(config, async (command) => {
     commands.push(command);
-    if (command.executable === "docker") {
+    if (command.executable === "docker" && command.args[0] !== "--context") {
       if (command.args[1] === "ls") return { stdout: inventory, stderr: "" };
       if (command.args[1] === "build") {
         const path = command.args[command.args.indexOf("--file") + 1]!;
@@ -42,6 +43,7 @@ function captureBuilds(config: Configuration, inventory = "", failBuild = false)
       }
       return { stdout: "", stderr: "" };
     }
+    if (command.args.includes("info")) return { stdout: '{"OSType":"windows","Architecture":"amd64"}', stderr: "" };
     return { stdout: command.args.includes("inspect")
       ? JSON.stringify([{ Id: `sha256:${"a".repeat(64)}`, Os: command.executable === "wslc" ? "linux" : "windows", Architecture: "amd64" }])
       : "", stderr: "" };
@@ -62,16 +64,122 @@ test("project inspection detects TypeScript and Rust without changing source fil
   await assert.rejects(inspectLocalProject(directory), { code: "invalid_project" });
 });
 
+function captureWslDocker(config = configuration.parse({}), engine = { os: "linux", architecture: "x86_64", kernel: "6.18-microsoft-standard-WSL2" }) {
+  const commands: Command[] = [];
+  const paths = new Map<string, string>();
+  const recipes: string[] = [];
+  const diagnostics: BuildDiagnostic[] = [];
+  const builder = new BuildKitProjects(config, async (command) => {
+    commands.push(command);
+    if (command.executable === "wsl") {
+      if (command.args[3] === "wslpath") {
+        const path = `/mnt/c/mapped path ${paths.size}`;
+        paths.set(path, command.args.at(-1)!);
+        return { stdout: `${path}\n`, stderr: "" };
+      }
+      const args = command.args.slice(6);
+      if (args[0] === "info") return { stdout: JSON.stringify(engine), stderr: "" };
+      if (args[1] === "ls") return {
+        stdout: JSON.stringify({ Name: "default", Driver: "docker", Nodes: [{ Status: "running", Platforms: ["linux/amd64"] }] }), stderr: ""
+      };
+      if (args[1] === "build") {
+        const recipe = paths.get(args[args.indexOf("--file") + 1]!)!;
+        recipes.push(await readFile(recipe, "utf8"));
+        assert.ok(paths.has(args.at(-1)!));
+      }
+      return { stdout: "", stderr: "" };
+    }
+    if (command.executable === "wslc") return {
+      stdout: command.args.includes("inspect") ? JSON.stringify([{ Id: `sha256:${"a".repeat(64)}`, Os: "linux", Architecture: "amd64" }]) : "", stderr: ""
+    };
+    assert.fail("Default Linux builds must not call Windows Docker or the remote BuildKit endpoint.");
+  });
+  return { builder, commands, paths, recipes, diagnostics };
+}
+
+test("Linux builds default to WSL2 Docker and map generated recipes, context and archive paths before WSLc import", async (t) => {
+  const directory = await project(t, {
+    "Cargo.toml": '[package]\nname = "sample"\nversion = "1.0.0"\n',
+    [join("src", "main.rs")]: 'fn main() { println!("hello"); }\n'
+  });
+  const { builder, commands, recipes, paths, diagnostics } = captureWslDocker(configuration.parse({ linuxDockerDistribution: "Ubuntu-24.04", wslcSession: "my-session" }));
+  const environment = await builder.environment({ target: "linux" });
+  assert.equal(environment.selections[0]?.execution, "linux-wsl-docker");
+  assert.equal(environment.selections[0]?.distribution, "Ubuntu-24.04");
+  assert.equal(environment.selections[0]?.available, true);
+  const stages: string[] = [];
+  const result = await builder.build(buildProject.parse({ id: "wsl-default", projectDirectory: directory, target: "linux" }),
+    "linux", async (stage) => { stages.push(stage); }, async (entry) => { diagnostics.push(entry); });
+  assert.equal(result.resolvedImage, `sha256:${"a".repeat(64)}`);
+  assert.deepEqual(stages, ["building", "loading", "validating"]);
+  assert.match(recipes[0]!, /FROM rust:1-bookworm/);
+  const build = commands.find((command) => command.executable === "wsl" && command.args[7] === "build")!;
+  assert.deepEqual(build.args.slice(0, 6), ["--distribution", "Ubuntu-24.04", "--exec", "docker", "--context", "default"]);
+  assert.ok(build.args.includes("linux/amd64"));
+  assert.equal(paths.get(build.args.at(-1)!), directory);
+  const load = commands.find((command) => command.executable === "wslc" && command.args.includes("load"))!;
+  const archive = load.args.at(-1)!;
+  const save = commands.find((command) => command.executable === "wsl" && command.args[7] === "save")!;
+  assert.ok(build.args.includes("--load"));
+  assert.equal(paths.get(save.args[save.args.indexOf("--output") + 1]!), archive);
+  assert.ok(commands.every((command) => !command.args.includes("lcm-linux-wsl")));
+  assert.ok(diagnostics.some((entry) => entry.command === "wsl docker buildx build" && entry.phase === "build-export"));
+  assert.doesNotMatch(JSON.stringify(diagnostics), /mapped path/);
+  await assert.rejects(stat(dirname(archive)), { code: "ENOENT" });
+});
+
+test("WSL Docker defaults reject the wrong engine OS, architecture or WSL version before building or importing", async (t) => {
+  const directory = await project(t);
+  for (const engine of [
+    { os: "windows", architecture: "amd64", kernel: "WSL2" },
+    { os: "linux", architecture: "arm64", kernel: "WSL2" },
+    { os: "linux", architecture: "amd64", kernel: "4.4-microsoft" }
+  ]) {
+    const { builder, commands } = captureWslDocker(configuration.parse({}), engine);
+    assert.equal((await builder.environment({ target: "linux" })).selections[0]?.available, false);
+    await assert.rejects(builder.build(buildProject.parse({ id: "wrong-engine", projectDirectory: directory, target: "linux" }), "linux", async () => {}), { code: "incompatible_builder" });
+    assert.ok(commands.every((command) => command.executable === "wsl" && command.args[6] === "info"));
+  }
+});
+
+test("WSL Docker failures retain build diagnostics and never silently fall back to another builder", async (t) => {
+  const directory = await project(t);
+  for (const fail of ["info", "build", "save"] as const) {
+    const commands: Command[] = [];
+    const diagnostics: BuildDiagnostic[] = [];
+    const builder = new BuildKitProjects(configuration.parse({}), async (command) => {
+      commands.push(command);
+      if (command.args.includes(fail)) throw new BuildCommandError("runtime_command_failed", "error: deliberate WSL Docker failure PASSWORD=secret-value", 17, false, false);
+      if (command.args[6] === "info") return { stdout: '{"os":"linux","architecture":"amd64","kernel":"WSL2"}', stderr: "" };
+      if (command.args[7] === "ls") return { stdout: '{"Name":"default","Driver":"docker","Nodes":[{"Status":"running","Platforms":["linux/amd64"]}]}', stderr: "" };
+      if (command.args[3] === "wslpath") return { stdout: "/mnt/c/build-path", stderr: "" };
+      if (command.executable === "wsl" && command.args[7] === "build") return { stdout: "", stderr: "" };
+      assert.fail("Unexpected fallback or runtime import.");
+    });
+    await assert.rejects(builder.build(buildProject.parse({ id: "wsl-failure", projectDirectory: directory, target: "linux" }), "linux",
+      async () => {}, async (entry) => { diagnostics.push(entry); }), { code: fail === "info" ? "builder_unavailable" : "build_failed" });
+    assert.equal(diagnostics.at(-1)?.phase, fail === "info" ? "builder" : "build-export");
+    assert.equal(diagnostics.at(-1)?.exitCode, 17);
+    assert.match(diagnostics.at(-1)!.output, /deliberate WSL Docker failure/);
+    assert.doesNotMatch(JSON.stringify(diagnostics), /secret-value/);
+    assert.ok(commands.every((command) => command.executable === "wsl"));
+  }
+});
+
 test("BuildKit uses explicit OS builders, exports archives, loads the selected stores and validates immutable image IDs", async (t) => {
   const directory = await project(t);
   const commands: Command[] = [];
   const archives: string[] = [];
   const runner: Runner = async (command) => {
     commands.push(command);
+    if (command.args.includes("info")) return { stdout: '{"OSType":"windows","Architecture":"amd64"}', stderr: "" };
+    if (command.executable === "docker" && command.args[1] === "ls") return {
+      stdout: JSON.stringify({ Name: "windows-remote", Driver: "remote", Nodes: [{ Status: "running", Platforms: ["windows/amd64"] }] }), stderr: ""
+    };
     if (command.executable === "docker" && command.args.includes("--output")) {
       archives.push(command.args[command.args.indexOf("--output") + 1]!.slice("type=docker,dest=".length));
     }
-    return { stdout: command.args.includes("inspect") && command.executable !== "docker"
+    return { stdout: command.args.includes("inspect") && (command.executable !== "docker" || command.args[0] === "--context")
       ? JSON.stringify([{ Id: `sha256:${"a".repeat(64)}`, Os: command.executable === "wslc" ? "linux" : "windows", Architecture: "amd64" }]) : "", stderr: "" };
   };
   const builder = new BuildKitProjects(configuration.parse({
@@ -95,9 +203,10 @@ test("BuildKit uses explicit OS builders, exports archives, loads the selected s
   assert.deepEqual(stages, ["building", "loading", "validating", "building", "loading", "validating"]);
   assert.ok(commands.some((command) => command.executable === "wslc" &&
     command.args.slice(0, 4).join(" ") === "--session test-session load --input"));
-  assert.ok(commands.some((command) => command.executable === "nerdctl" &&
-    command.args.slice(0, 4).join(" ") === "--namespace test-images load --input"));
+  assert.ok(commands.some((command) => command.executable === "docker" &&
+    command.args.slice(0, 4).join(" ") === "--context default load --input"));
   assert.equal(archives.length, 2);
+  assert.ok(!commands.some((command) => command.args[2] === "build"));
   for (const archive of archives) await assert.rejects(stat(dirname(archive)), { code: "ENOENT" });
 });
 
@@ -121,7 +230,140 @@ test("builds reject Dockerfiles outside the project and report unavailable build
   assert.equal(buildProject.safeParse({ ...input, windows: { builder: "wrong", dockerfile: "Dockerfile.windows" } }).success, false);
 });
 
-test("Rust projects without Dockerfiles or settings build both platforms with automatically selected compatible builders", async (t) => {
+test("per-platform diagnostics retain compiler failures and import failures without leaking raw secrets or losing phase", async (t) => {
+  const directory = await project(t);
+  for (const failingPhase of ["build-export", "import", "validation"] as const) {
+    const diagnostics: BuildDiagnostic[] = [];
+    const builder = new BuildKitProjects(configuration.parse({}), async (command) => {
+      const phase = command.executable === "docker" ? command.args[1] === "build" ? "build-export" : "builder"
+        : command.args.includes("load") ? "import" : "validation";
+      if (phase === failingPhase) throw new BuildCommandError("runtime_command_failed",
+        `${"x".repeat(40000)}\n${directory}\\src\\main.rs:10 error E0308: mismatched types\nPASSWORD=secret-value\nhttps://user:secret@example.invalid`,
+        23, false, false);
+      return { stdout: "", stderr: "warning: retained" };
+    });
+    await assert.rejects(builder.build(buildProject.parse({
+      id: "diagnostic-test", projectDirectory: directory, target: "linux", linux: { builder: "linux", dockerfile: "Dockerfile.linux" }
+    }), "linux", async () => {}, async (entry) => { diagnostics.push(entry); }), {
+      code: failingPhase === "build-export" ? "build_failed" : "runtime_command_failed"
+    });
+    const last = diagnostics.at(-1)!;
+    assert.equal(last.phase, failingPhase);
+    assert.equal(last.exitCode, 23);
+    assert.equal(last.outcome, "failed");
+    assert.equal(last.output.length, 32768);
+    assert.equal(last.truncated, true);
+    assert.match(last.output, /error E0308: mismatched types/);
+    assert.doesNotMatch(JSON.stringify(diagnostics), /secret-value|example\.invalid/);
+    assert.ok(!last.output.includes(directory));
+    assert.ok(diagnostics.slice(0, -1).every((entry) => entry.outcome === "succeeded"));
+  }
+});
+
+  test("Windows Docker-driver builds use explicit context legacy build and image save with preserved ignore rules", async (t) => {
+    const directory = await project(t, {
+      "Cargo.toml": "[package]\n",
+      "Dockerfile.windows": "FROM mcr.microsoft.com/windows/nanoserver:ltsc2022\n",
+      ".dockerignore": "kept.txt\n",
+      "Dockerfile.windows.dockerignore": "private.txt\n",
+      "private.txt": "synthetic secret",
+      "kept.txt": "context content"
+    });
+    const commands: Command[] = [];
+    const diagnostics: BuildDiagnostic[] = [];
+    let buildContext = "";
+    const builder = new BuildKitProjects(configuration.parse({}), async (command) => {
+      commands.push(command);
+      if (command.args[0] === "buildx" && command.args[1] === "ls") return {
+        stdout: JSON.stringify({ Name: "windows-context", Driver: "docker", Nodes: [{ Status: "running", Platforms: ["windows(10.0.26310)/amd64"] }] }), stderr: ""
+      };
+      if (command.args[2] === "info") return { stdout: JSON.stringify(command.args.at(-1) === "json"
+        ? { OSType: "windows", Architecture: "x86_64" } : { os: "windows", architecture: "x86_64" }), stderr: "" };
+      if (command.args[2] === "build") {
+        assert.equal(command.env?.DOCKER_BUILDKIT, "0");
+        assert.deepEqual(command.args.slice(0, 5), ["--context", "windows-context", "build", "--isolation", "hyperv"]);
+        assert.equal(command.args[command.args.indexOf("--memory") + 1], "4g");
+        buildContext = command.args.at(-1)!;
+        assert.equal(await readFile(join(buildContext, "kept.txt"), "utf8"), "context content");
+        await assert.rejects(stat(join(buildContext, "private.txt")), { code: "ENOENT" });
+        assert.equal(await readFile(join(buildContext, ".dockerignore"), "utf8"), "private.txt\n");
+      }
+      if (command.args[2] === "image") assert.ok(commands.some((entry) => entry.args[2] === "build"));
+      if (command.args[2] === "image" && command.args[3] === "inspect") return {
+        stdout: JSON.stringify([{ Id: `sha256:${"a".repeat(64)}`, Os: "windows", Architecture: "amd64" }]), stderr: ""
+      };
+      return { stdout: "", stderr: "" };
+    });
+    const input = buildProject.parse({ id: "legacy-test", projectDirectory: directory, target: "windows" });
+    const result = await builder.build(input, "windows", async () => {}, async (entry) => { diagnostics.push(entry); });
+    assert.equal(result.resolvedImage, `sha256:${"a".repeat(64)}`);
+    assert.ok(commands.some((entry) => entry.args.slice(0, 4).join(" ") === "--context windows-context image save"));
+    assert.ok(!commands.some((entry) => entry.args[0] === "buildx" && entry.args[1] === "build"));
+    assert.deepEqual(diagnostics.map((entry) => entry.command), ["docker info", "docker build", "docker image save", "docker info", "docker load", "docker info", "docker image inspect"]);
+    assert.equal(await readFile(join(directory, ".dockerignore"), "utf8"), "kept.txt\n");
+    await assert.rejects(stat(buildContext), { code: "ENOENT" });
+    assert.equal((await builder.environment({ target: "windows" })).selections[0]!.execution, "windows-docker-legacy");
+  });
+
+  test("legacy Windows build and save failures do not import or fall back to BuildKit", async (t) => {
+    const directory = await project(t);
+    for (const fail of ["build", "save", "engine"] as const) {
+      const commands: Command[] = [];
+      const diagnostics: BuildDiagnostic[] = [];
+      const builder = new BuildKitProjects(configuration.parse({}), async (command) => {
+        commands.push(command);
+        if (command.args[1] === "ls") return {
+          stdout: JSON.stringify({ Name: "windows-context", Driver: "docker", Nodes: [] }), stderr: ""
+        };
+        if (command.args[2] === "info") return { stdout: JSON.stringify({ os: fail === "engine" ? "linux" : "windows", architecture: "amd64" }), stderr: "" };
+        if (command.args.includes(fail)) throw new BuildCommandError("runtime_command_failed", "error: deliberate command failure", 1, false, false);
+        return { stdout: "", stderr: "" };
+      });
+
+      await assert.rejects(builder.build(buildProject.parse({
+        id: "legacy-failed", projectDirectory: directory, target: "windows", windows: { builder: "windows-context", dockerfile: "containers\\Dockerfile.windows" }
+      }), "windows", async () => {}, async (entry) => { diagnostics.push(entry); }), { code: fail === "engine" ? "incompatible_builder" : "build_failed" });
+      assert.ok(!commands.some((entry) => entry.args.includes("load")));
+      assert.ok(!commands.some((entry) => entry.args[0] === "buildx" && entry.args[1] === "build"));
+      if (fail === "build") assert.ok(!commands.some((entry) => entry.args.includes("save")));
+      if (fail !== "engine") assert.match(diagnostics.at(-1)!.output, /deliberate command failure/);
+    }
+  });
+test("legacy Windows builds preserve generated recipes and secret exclusions without changing existing project recipes", async (t) => {
+  const directory = await project(t, {
+    "server.js": "console.log('hello');\n",
+    "Dockerfile.windows": "FROM scratch\n",
+    ".dockerignore": "excluded.txt\n",
+    "excluded.txt": "excluded content",
+    ".env": "APP_PASSWORD=synthetic-value"
+  });
+  const builder = new BuildKitProjects(configuration.parse({}), async (command) => {
+    if (command.args[1] === "ls") return {
+      stdout: JSON.stringify({ Name: "windows-context", Driver: "docker", Nodes: [{ Status: "running", Platforms: ["windows/amd64"] }] }), stderr: ""
+    };
+    if (command.args[2] === "info") return { stdout: command.args.at(-1) === "json"
+      ? '{"OSType":"windows","Architecture":"amd64"}' : '{"os":"windows","architecture":"amd64"}', stderr: "" };
+    if (command.args[2] === "build") {
+      const context = command.args.at(-1)!;
+      const recipe = command.args[command.args.indexOf("--file") + 1]!;
+      assert.match(await readFile(recipe, "utf8"), /server\.js/);
+      assert.equal(await readFile(join(context, "server.js"), "utf8"), "console.log('hello');\n");
+      for (const file of [".env", "excluded.txt"]) await assert.rejects(stat(join(context, file)), { code: "ENOENT" });
+      assert.match(await readFile(join(context, ".dockerignore"), "utf8"), /excluded\.txt/);
+    }
+    if (command.args[2] === "image" && command.args[3] === "inspect") return {
+      stdout: JSON.stringify([{ Id: `sha256:${"a".repeat(64)}`, Os: "windows", Architecture: "amd64" }]), stderr: ""
+    };
+    return { stdout: "", stderr: "" };
+  });
+  await builder.build(buildProject.parse({
+    id: "generated-legacy", projectDirectory: directory, target: "windows", windows: { dockerfileMode: "generated" }
+  }), "windows", async () => {});
+  assert.equal(await readFile(join(directory, "Dockerfile.windows"), "utf8"), "FROM scratch\n");
+  assert.equal(await readFile(join(directory, ".dockerignore"), "utf8"), "excluded.txt\n");
+});
+
+test("Rust projects without Dockerfiles build both platforms with configured Linux and discovered Windows builders", async (t) => {
   const directory = await project(t, {
     "Cargo.toml": '[package]\nname = "sample"\nversion = "1.0.0"\n',
     [join("src", "main.rs")]: 'fn main() { println!("hello"); }\n',
@@ -134,7 +376,7 @@ test("Rust projects without Dockerfiles or settings build both platforms with au
     { Name: "z-windows", Nodes: [{ Status: "running", Platforms: ["windows/amd64"] }] },
     { Name: "a-windows", Nodes: [{ Status: "running", Platforms: ["linux/arm64"] }, { Status: "running", Platforms: ["windows/amd64"] }] }
   ].map((entry) => JSON.stringify(entry)).join("\n");
-  const { builder, commands, files } = captureBuilds(configuration.parse({}), inventory);
+  const { builder, commands, files } = captureBuilds(configuration.parse({ builders: { linux: "z-linux-current" } }), inventory);
   const input = buildProject.parse({ id: "rust-app", target: "both", projectDirectory: directory });
   const original = await readdir(directory, { recursive: true });
   for (const platform of ["linux", "windows"] as const) {
@@ -148,10 +390,16 @@ test("Rust projects without Dockerfiles or settings build both platforms with au
   assert.match(files[0]!.text, /cargo build --release --bins/);
   assert.match(files[0]!.text, /test "\$\(wc -l < \/tmp\/lcm-binaries\)" -eq 1/);
   assert.match(files[1]!.text, /windowsservercore-ltsc2022/);
-  assert.match(files[1]!.text, /Microsoft.VisualStudio.Workload.VCTools/);
+  const installer = Buffer.from(files[1]!.text.match(/-EncodedCommand (\S+)/)![1]!, "base64").toString("utf16le");
+  assert.match(installer, /Microsoft.VisualStudio.Workload.VCTools/);
   assert.match(files[1]!.text, /x86_64-pc-windows-msvc/);
   assert.match(files[1]!.text, /vcvars64.bat && cargo build --release --bins/);
   assert.match(files[1]!.text, /\$bins.Count -ne 1/);
+  assert.match(files[1]!.text, /ENV RUSTFLAGS="-C target-feature=\+crt-static"/);
+  assert.match(files[1]!.text, /RUN set "PATH=C:\\cargo\\bin;%PATH%" && call/);
+  assert.doesNotMatch(files[1]!.text, /ENV PATH=/);
+  assert.match(files[1]!.text, /FROM mcr\.microsoft\.com\/windows\/nanoserver:ltsc2022\nWORKDIR C:\/app\nCOPY --from=build/);
+  assert.match(files[1]!.text, /USER ContainerUser/);
   assert.deepEqual(JSON.parse(files[1]!.text.trim().split("\n").at(-1)!.slice(4)), ["C:\\app\\lcm-app.exe"]);
   for (const file of files) {
     assert.match(file.ignore!, /private-data\n!target\/\n/);
@@ -172,7 +420,7 @@ test("per-OS configuration defaults discover existing Dockerfiles without requir
     await builder.build(input, platform, async () => {});
     assert.ok(commands.some((command) => command.args.join(" ") === `buildx inspect default-${platform} --bootstrap`));
   }
-  assert.equal(commands.some((command) => command.args[1] === "ls"), false);
+  assert.equal(commands.filter((command) => command.args[1] === "ls").length, 1);
   assert.equal(files[0]!.path, join(directory, "Dockerfile.linux"));
   assert.equal(files[1]!.path, join(directory, "containers", "Dockerfile.windows"));
   assert.equal(files[0]!.text, "FROM scratch\n");
@@ -238,22 +486,22 @@ test("builder discovery reports missing platforms and malformed inventory withou
   ]) {
     const { builder, commands } = captureBuilds(configuration.parse({}), inventory);
     await assert.rejects(builder.build(buildProject.parse({
-      id: "no-builder", target: "linux", projectDirectory: directory
-    }), "linux", async () => {}), { code });
+      id: "no-builder", target: "windows", projectDirectory: directory
+    }), "windows", async () => {}), { code });
     assert.equal(commands.length, 1);
     assert.equal(commands[0]!.args.join(" "), "buildx ls --format json --timeout 5s");
   }
 });
 
 test("environment discovery returns real selected names and platforms without leaking endpoint diagnostics or bootstrapping", async () => {
-  const { builder, commands } = captureBuilds(configuration.parse({ builders: { windows: "windows-team" } }), [
+  const { builder, commands } = captureBuilds(configuration.parse({ builders: { linux: "linux-team", windows: "windows-team" } }), [
     { Name: "linux-team", Current: true, Nodes: [{ Status: "running", Platforms: ["linux/amd64"] }] },
     { Name: "windows-team", Nodes: [{ Status: "running", Platforms: ["windows/amd64"] }] },
     { Name: "broken", Err: "https://user:secret@example.invalid", Nodes: [] }
   ].map((entry) => JSON.stringify(entry)).join("\n"));
   const environment = await builder.environment();
   assert.deepEqual(environment.selections.map(({ platform, name, source, available }) => ({ platform, name, source, available })), [
-    { platform: "linux", name: "linux-team", source: "discovered", available: true },
+    { platform: "linux", name: "linux-team", source: "configured", available: true },
     { platform: "windows", name: "windows-team", source: "configured", available: true }
   ]);
   assert.ok(environment.builders.find((entry) => entry.name === "broken")?.error);

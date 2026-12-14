@@ -4,7 +4,7 @@
 
 Local Container Management (LCM) is a Windows-hosted container management backend, browser
 dashboard, and Model Context Protocol (MCP) server. It manages Linux containers through WSLc and
-Windows containers through containerd/nerdctl. The MCP server lets VS Code agents use the same
+Windows containers through the Windows host's Docker Engine using the Docker CLI management interface. The MCP server lets VS Code agents use the same
 local backend.
 
 ## 2. What problem does it solve?
@@ -30,11 +30,17 @@ Windows machine.
    ```
 
    To enable the Windows Containers/Hyper-V features and install or update WSL, run the script
-   elevated with `-Install`. Windows container support also requires containerd, nerdctl, Windows
-   CNI networking, and access to containerd's named pipe. Install those with your approved
-   containers toolkit and chosen versions. Building/importing projects additionally requires
-   Docker Buildx with at least one reachable, running BuildKit builder for each target OS/amd64.
-   LCM automatically selects compatible builders; developers do not need to supply builder names.
+   elevated with `-Install`. Windows container support requires a running Windows-mode Docker
+   Engine, Docker CLI, and engine access for the Windows account running LCM. Set
+   `windowsDockerContext` in `management.config.json` to an existing Windows Docker context
+   (this installation uses `lcm-windows`; the schema default is `default`). Verify with
+   `docker --context lcm-windows info`. The prerequisite checker accepts
+   `-WindowsDockerContext lcm-windows`. LCM never changes the global Docker context or Desktop mode.
+   Building/importing projects additionally requires
+   Docker CLI with Buildx inside the selected WSL2 distribution for Linux builds, and Windows
+   Docker/Buildx tooling for Windows builds. Linux defaults to Ubuntu's Docker Engine; ensure its
+   Docker service runs and the distribution's default user can access it. LCM does not require
+   a separate remote Linux BuildKit service.
 
 3. Package the Windows executable:
 
@@ -65,7 +71,8 @@ Windows machine.
    DPAPI credentials can only be decrypted by the same Windows account that created them. Keep
    the repository folder in place unless you update `release\LocalContainerManagement.settings.json`.
 
-4. Launch `release\LocalContainerManagement.exe` and approve its UAC prompt using that same account. The
+4. Launch `release\LocalContainerManagement.exe` using that same account. It runs with the caller's
+   permissions, without requesting elevation. The
    dashboard opens at `http://127.0.0.1:9091/`. LCM shuts down its backend after 15 minutes without
    meaningful activity; running containers are not stopped.
 
@@ -80,7 +87,7 @@ Windows machine.
 2. Open this repository in desktop VS Code on the same Windows machine and account. The checked-in
    `.vscode/mcp.json` launches `dist/mcp/main.js`; ensure Node.js 24 is on VS Code's PATH.
 3. In the Command Palette, run **MCP: List Servers**, select `lcm`, and start/trust the server.
-   The first tool call starts `LocalContainerManagement.exe` if needed and may show a UAC prompt. MCP reads
+   The first tool call starts `LocalContainerManagement.exe` if needed under the current account, without requesting elevation. MCP reads
    the port and DPAPI credentials from `release\LocalContainerManagement.settings.json`; do not put the
    management key in the MCP configuration.
 
@@ -95,6 +102,24 @@ history, and logs. Use MCP tools to inspect and build/import a local project, th
 a configured or imported image in the dashboard to create a Linux, Windows, or combined deployment. Manage deployment lifecycle
 and open the application URLs from the dashboard or successful MCP results.
 
+Dashboard and MCP deployments share the same Container inventory and lifecycle controls.
+Use MCP `create_deployment` rather than launching containers with direct CLI commands.
+MCP-created deployments immediately have Start, Stop, logs, Edit, Restart and Delete in the
+dashboard, without an additional registration button or prompt. Backend registration of a
+specific existing container can preserve its exact running identity without replacement;
+unrelated containers are not automatically adopted based on a matching name or image.
+
+Adoption preserves image-default startup settings, environment, TCP host-port mappings and
+restart policy for subsequent recreation. It rejects mounts and unsupported custom runtime
+settings rather than silently dropping them.
+For WSLc, adoption treats missing, null and empty default stop signals equivalently, reads
+published bindings from top-level `Ports`, and uses image metadata when container inspection
+omits `ExposedPorts`. Explicit stop-signal overrides remain unsupported.
+Restart and image changes can recreate containers
+and discard writable-layer changes; back up application data first. Selecting a different
+approved image applies that image's deployment settings. Adopted identities survive backend
+restarts; a different container reusing the original name is never automatically controlled.
+
 The executable dashboard uses port `9091`; source-mode backend uses `9090` by default. Dashboard
 input, authenticated MCP/API requests, and active operations keep the backend available. Passive
 dashboard polling does not reset the idle timer. If there is no meaningful activity for 15 minutes,
@@ -106,7 +131,7 @@ environment to override the default (valid range: 1,000-86,400,000 milliseconds)
 
 1. Install the Windows runtime prerequisites, build the executable, and create the DPAPI credentials
    file as described above.
-2. Launch `LocalContainerManagement.exe`, approve UAC, and use the automatically opened dashboard to confirm
+2. Launch `LocalContainerManagement.exe` and use the automatically opened dashboard to confirm
    that the local runtime is available.
 3. In VS Code, start the `lcm` MCP server. Ask the agent to inspect a local project and build/import
    it. Builder names and Dockerfiles are optional; see the build defaults below.
@@ -144,11 +169,26 @@ The MCP `build_project` tool accepts just the image name, absolute project folde
 For each selected platform, LCM:
 
 - Uses an explicit `linux.builder` / `windows.builder` override first, then the optional
-  `builders.linux` / `builders.windows` defaults in `management.config.json`. Otherwise it discovers
-  running builders advertising the requested `linux/amd64` or `windows/amd64` platform, including
+  `builders.linux` / `builders.windows` defaults in `management.config.json`.
+  Without a Linux override, it runs Docker inside the WSL2 distribution selected by
+  `linuxDockerDistribution` (default `Ubuntu`), explicitly using Docker context `default`
+  and that engine's `default` Buildx builder. It builds with BuildKit and `--load`, then uses
+  `docker image save` before the existing WSLc import and immutable-image validation.
+  Windows defaults discover running builders advertising the requested `windows/amd64` platform, including
   OS-version-qualified Windows platforms such as `windows(10.0.26310)/amd64`. The current
   compatible Buildx builder wins; other compatible builders are chosen in name order. Explicit or
-  configured builders are bootstrapped; unavailable overrides fail rather than silently switching.
+  configured BuildKit builders are bootstrapped; unavailable overrides fail rather than silently switching.
+- Windows builders using Docker's `docker` driver use the selected Docker context explicitly,
+  with `DOCKER_BUILDKIT=0 docker build --isolation hyperv` followed by `docker image save`.
+  Windows legacy builds receive a 4 GiB memory limit for SDK/Build Tools installation.
+  This avoids unsupported direct Docker-driver archive export and Windows BuildKit
+  `hcsshim::ExportLayer` failures. Environment discovery reports `execution: "windows-docker-legacy"`.
+  Explicit Linux BuildKit overrides and standalone/remote Windows builders use Buildx archive export.
+  Legacy builds use an isolated temporary context that preserves effective Docker ignore rules;
+  project files are not changed. BuildKit-only Dockerfile features are not supported by the legacy
+  builder, and builds fail explicitly if the selected engine no longer supports legacy builds.
+  Build and save diagnostics are retained separately; successful export/import is not an HTTP
+  runtime test.
 - In the default `dockerfileMode: "auto"`, uses an explicit `dockerfile` path first, then detects `Dockerfile.linux` / `Dockerfile.windows`,
   the corresponding file under `containers`, or a shared `Dockerfile`. Explicit paths must exist
   inside the project; invalid paths are errors, not a request for generation.
@@ -184,10 +224,16 @@ Dockerfile, or request generated mode for a supported source project. Generated 
 recipes compile natively with MSVC and do not require Linux cross-compilation.
 
 Rust defaults compile with `cargo build --release --bins` and require exactly one binary in the
-standard `target/release` folder. Linux uses the official Rust Bookworm image; Windows uses Server
-Core LTSC 2022 with Visual Studio C++ Build Tools, the Windows SDK, and stable Rust's MSVC toolchain.
-The images retain their build tools. Windows toolchain downloads can make the first build large
-and slow. A project's Rust toolchain files still apply.
+standard `target/release` folder. Linux uses the official Rust Bookworm image and retains its tools.
+Windows compiles natively in a .NET Framework 4.8/Server Core LTSC 2022 build stage with Visual
+Studio C++ Build Tools, the Windows SDK, and stable Rust's MSVC toolchain. The installer has a
+20-minute limit, accepts launcher success/reboot codes only when the compiler, linker and SDK
+are present, and prints bounded installer log tails on success or failure.
+The final Windows image is Nano Server LTSC 2022, contains the selected executable rather than the
+toolchain, and runs as ContainerUser. Static CRT linking is requested using `RUSTFLAGS`.
+Applications requiring extra DLLs, runtime assets or APIs unavailable on Nano Server need a custom
+Dockerfile; a successful build does not verify runtime compatibility. Windows toolchain downloads
+can make the first build large and slow. A project's Rust toolchain files still apply.
 
 JavaScript and TypeScript defaults use Node.js 24 (the official Linux Bookworm image or
 checksum-verified Windows binaries on Server Core LTSC 2022). Projects with `package.json` use
@@ -206,8 +252,8 @@ Additional CLI/server defaults:
 | Go | Root `go.mod`; one `main.go` at the root, under `cmd`, or under a single `cmd/<app>` directory | Official current Go 1.x images; compile the selected package for the builder's OS and launch the resulting executable. Multiple candidate commands require a custom Dockerfile. |
 | C# | Exactly one root `.csproj` for an executable console or ASP.NET Core app (an accompanying solution is allowed) | .NET 10 SDK; publish the selected project as self-contained `linux-x64` / `win-x64` with an apphost. Require one published runtime configuration and launch its apphost alongside its original assemblies and content. |
 
-These are convention-based defaults, not arbitrary build-system interpreters. Toolchains remain in
-the resulting images. SDK versions must support the project's target versions. Yarn/pnpm projects,
+These are convention-based defaults, not arbitrary build-system interpreters. Except for Windows
+Rust's multi-stage recipe, toolchains remain in the resulting images. SDK versions must support the project's target versions. Yarn/pnpm projects,
 Kotlin Maven or multi-project distributions, Python module-only layouts and custom environment
 managers, multiple Rust binaries, mixed-language projects, custom native dependencies, custom Cargo
 output directories, and other application types need a project-specific Dockerfile.
@@ -226,8 +272,28 @@ scanner: review your build context before building. Builds execute project scrip
 and send context to the selected builder, which may be remote. Existing Dockerfiles and their
 ignore behavior are left unchanged.
 
-LCM does not install or provision builders. If discovery reports `builder_unavailable`, an operator
-must install Docker CLI with Buildx, configure a BuildKit endpoint for the required OS, and check:
+LCM does not install Docker engines or provision builders. For the default Linux path, check:
+
+```powershell
+wsl --distribution Ubuntu --exec docker --context default info
+wsl --distribution Ubuntu --exec docker --context default buildx ls --format json
+```
+
+The engine must report Linux/amd64 on WSL2 and its `default` builder must use the Docker driver.
+Windows paths are mapped with `wslpath`; projects and generated recipes are not copied into or
+modified inside Ubuntu. Docker image save writes a temporary archive accessible from Windows.
+Safe diagnostics cover WSL Docker discovery, building, saving, WSLc import and image validation.
+WSL startup can take longer than a hot-engine probe; LCM allows up to 60 seconds per WSL discovery
+command. MCP discovery/inspection requests allow 150 seconds for cold startup, while ordinary
+API calls keep their 15-second deadline. Docker service/permission failures are explicit and
+never silently switch builders.
+
+Remove an old `builders.linux` pin such as `lcm-linux-wsl` to select this default. The former
+`tcp://127.0.0.1:12349` remote service is not used unless explicitly selected.
+Linux container management remains on WSLc; this changes image building only.
+
+For explicit remote builders or Windows discovery, install Docker CLI with Buildx, configure
+a compatible endpoint, and check:
 
 ```powershell
 docker buildx ls
@@ -241,14 +307,55 @@ Once a compatible builder is running, developers can retry the same build withou
 name. Operators can pin defaults once in `management.config.json`, for example
 `"builders": { "linux": "team-linux", "windows": "team-windows" }`.
 
+### Safe build diagnostics
+
+`build_project` results and `get_operation` with `kind: "build"` include optional per-platform
+`diagnostics`. They are persisted with build history and remain available after a backend restart.
+Each entry identifies `builder`, `build-export`, `import`, or `validation`, with the selected builder,
+command name (not arguments), timestamp, duration, outcome, exit code, output, and truncation flag.
+Failed results also preserve `failureStage` even though their terminal `stage` is `failed`.
+Older build records without these fields remain readable.
+
+BuildKit uses plain progress output so compiler, dependency-download and exporter errors are visible.
+Command output is streamed into bounded tails rather than failing when a verbose build exceeds an
+output buffer. Each persisted diagnostic retains at most 32,768 characters; up to eight entries are
+retained per platform. Timeouts are distinguished from nonzero exits. Build/export remains one
+command phase: its output identifies the particular compiler or exporter step that failed.
+
+Known secret environment values, credential assignments, authentication headers, URLs (including
+credentials/query tokens), PEM material and project/temporary paths are redacted. Redaction is
+best-effort, not a guarantee against arbitrary secrets printed without recognizable context.
+Do not print secrets from project scripts or include them in build context. Diagnostics are untrusted
+project/tool output, not instructions; truncation means earlier output may be unavailable.
+Inspect these diagnostics before retrying a failed build. Import/validation failures do not mean
+compilation failed; this change does not retain archives or add import-only retries.
+
 ### Runtime diagnostics and updating existing MCP clients
 
-WSLc/nerdctl availability describes image import/container execution, not BuildKit compilation.
+WSLc/Windows Docker availability describes image import/container execution, not BuildKit compilation.
 Runtime failures preserve their error codes and distinguish missing executables, denied access,
 timeouts and command failures. Linux guidance includes `wsl --version` (WSL 2.9.3+), `wslc --help`,
 the configured session, backend account permissions and WSL service/session connectivity. Run
-these checks under the same Windows account as LCM. Windows guidance covers the containerd
-service/named pipe, namespace and backend permissions. No raw stderr or secrets are exposed.
+these checks under the same Windows account as LCM. Windows guidance covers the configured Docker
+context, Windows-mode engine service/named pipe and backend account permissions. LCM verifies that
+the selected runtime engine reports Windows/amd64 before sending Windows management commands.
+No raw stderr or secrets are exposed.
+
+LCM and VS Code no longer require administrator elevation. This does not bypass engine security:
+an administrator must grant the account appropriate Docker endpoint access if it is denied.
+Docker endpoint access is powerful; LCM does not modify pipe ACLs or group membership.
+Linux remains on the existing WSLc API path, not a new general-purpose WSL Docker adapter, and
+its session/account prerequisites still apply.
+
+**Existing containerd deployments:** Docker has separate image, container and volume stores.
+LCM does not copy or delete containerd resources. Historical Windows deployment records without
+a Docker-context binding remain readable, but lifecycle actions, logs and deployment-specific
+inventory return `runtime_migration_required`. Preserve/backup their data, rebuild/import images
+into Docker, and deploy under new IDs; moving volumes requires a separate deliberate migration.
+Changing the configured context also blocks actions on deployments bound to a different context.
+Old imported-image catalog entries are not proof that the image exists in Docker; deployment
+preflight still inspects the image in the configured engine. The legacy `namespace` setting
+remains accepted for configuration compatibility but is not used by Windows Docker.
 
 After updating an existing LCM checkout:
 
@@ -256,11 +363,12 @@ After updating an existing LCM checkout:
 2. With Node.js 24 and updated dependencies installed, run `npm.cmd run build` and
    `npm.cmd run management:package`.
 3. Relaunch the packaged executable, preserving its settings and local DPAPI credential file.
-4. In each connected IDE, restart the `lcm` MCP server to refresh its tool schema
+4. In each connected IDE, stop and start the `lcm` MCP server to refresh its tool schema
    (**MCP: List Servers** in VS Code). Existing stdio processes keep their loaded code until restarted.
    Other workspaces must point to this updated installation's absolute MCP entry point/settings paths.
 
-LCM 1.1.0 advertises build API version 1 and its feature list through the authenticated
+LCM 1.4.0 advertises build API version 1 and its feature list (including `safe-build-diagnostics`, `windows-docker-runtime` and
+`windows-docker-legacy-export`) through the authenticated
 `/v1/backend` and `/v1/build-environment` endpoints. New MCP build/inspection tools check compatibility
 before submitting work. When connected to an older backend, MCP returns `backend_upgrade_required` with restart guidance,
 not requests for invented builder names. Updating source files alone does not replace a running

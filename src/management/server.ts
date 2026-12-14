@@ -2,7 +2,7 @@ import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
-import { buildProject, createDeployment, identifier, inspectProject, ManagementError, platform, publicError, target, targetRequest, updateDeployment } from "./models.ts";
+import { adoptDeployment, buildProject, createDeployment, identifier, inspectProject, ManagementError, platform, publicError, target, targetRequest, updateDeployment } from "./models.ts";
 import type { Operation } from "./models.ts";
 import type { ManagementService } from "./service.ts";
 import { dashboardAsset } from "./assets.ts";
@@ -205,6 +205,9 @@ export function createManagementApi(
     } else if (method === "GET" && path === "/v1/deployments") {
       z.strictObject({}).parse(query);
       json(response, 200, await service.deployments());
+    } else if (method === "POST" && path === "/v1/deployments/adopt") {
+      z.strictObject({}).parse(query);
+      json(response, 201, await service.adopt(adoptDeployment.parse(await body(request))));
     } else if (method === "POST" && path === "/v1/deployments") {
       z.strictObject({}).parse(query);
       accepted(response, await service.create(createDeployment.parse(await body(request))));
