@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -75,6 +75,45 @@ await startManagement(process.env, async url => console.log("LAUNCH " + new URL(
   const store = new ManagementStore(directory);
   await store.initialize();
   await store.close();
+});
+
+test("headless startup and API reads do not open the dashboard, but explicit opening remains available", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "management-headless-"));
+  const probe = createServer();
+  await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
+  const address = probe.address();
+  assert.ok(address && typeof address !== "string");
+  const port = address.port;
+  await new Promise<void>((resolve, reject) => probe.close((error) => error ? reject(error) : resolve()));
+  const base = `http://127.0.0.1:${port}`;
+  const marker = join(directory, "browser-opened");
+  const apiKey = randomBytes(32).toString("hex");
+  const moduleUrl = new URL("../src/management/app.ts", import.meta.url).href;
+  const script = `import { startManagement } from ${JSON.stringify(moduleUrl)};
+import { writeFile } from "node:fs/promises";
+await startManagement(process.env, async () => writeFile(${JSON.stringify(marker)}, "opened"), false);`;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
+    env: {
+      ...process.env, Management__ApiKey: apiKey, Management__Port: String(port),
+      Management__Directory: directory, Management__Config: join(process.cwd(), "management.config.json")
+    },
+    stdio: ["ignore", "pipe", "pipe"], windowsHide: true
+  });
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+  await once(child.stdout, "data", { signal: AbortSignal.timeout(15_000) });
+  const headers = { "X-Api-Key": apiKey, Origin: base };
+  for (const path of ["/v1/backend", "/v1/deployments", "/v1/operations"]) {
+    assert.equal((await fetch(base + path, { headers })).status, 200);
+  }
+  await assert.rejects(readFile(marker), { code: "ENOENT" });
+  assert.equal((await fetch(`${base}/v1/browser`, { method: "POST", headers })).status, 200);
+  assert.equal(await readFile(marker, "utf8"), "opened");
+  const exited = once(child, "exit");
+  assert.equal((await fetch(`${base}/v1/backend/stop`, { method: "POST", headers })).status, 202);
+  assert.equal((await exited)[0], 0);
 });
 
 test("idle timeout honors active dashboard heartbeats and then shuts down gracefully", async (t) => {

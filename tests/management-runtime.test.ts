@@ -21,6 +21,22 @@ test("configuration supports an empty profile catalog", () => {
   assert.deepEqual(configuration.parse({}).profiles, {});
 });
 
+test("Linux operations use WSLc automatic persistent default session resolution after cold starts", async () => {
+  const { runtime, commands } = fixture();
+  await runtime.probe("linux");
+  await runtime.load("linux", "C:\\images\\linux.tar");
+  await runtime.create("linux", manager, "demo", { profile: "demo", hostPort: 18080 });
+  const reconnected = new CliRuntime(config, async (command) => {
+    commands.push(command);
+    return { stdout: "", stderr: "" };
+  });
+  await reconnected.probe("linux");
+  const linux = commands.filter((command) => command.executable === "wslc");
+  assert.ok(linux.some((command) => command.args[0] === "load"));
+  assert.ok(linux.some((command) => command.args[0] === "run"));
+  assert.ok(linux.every((command) => !command.args.includes("--session")));
+});
+
 test("Windows commands reject non-Windows engines before touching their containers", async () => {
   for (const metadata of [
     { OSType: "linux", Architecture: "x86_64" },
@@ -68,13 +84,13 @@ test("runtime reachability uses the dedicated probe runner without enumerating c
 });
 
 test("runtime errors give safe platform/account/session guidance while retaining the actual failure code", async () => {
-  for (const code of ["runtime_not_found", "runtime_access_denied", "runtime_timeout", "runtime_command_failed"]) {
+  for (const code of ["runtime_not_found", "runtime_access_denied", "runtime_timeout", "runtime_command_failed", "runtime_session_not_found"]) {
     const runtime = new CliRuntime(configuration.parse({ wslcSession: "my-linux-session" }), async () => {
       throw new ManagementError(502, code, `raw endpoint diagnostic ${secret}`);
     });
     await assert.rejects(runtime.list("linux", manager), (error: unknown) =>
       error instanceof ManagementError && error.code === code &&
-      error.message.includes("my-linux-session") && error.message.includes("wsl --version") &&
+      error.message.includes("my-linux-session") && error.message.includes("omit wslcSession") &&
       error.message.includes("backend") && !error.message.includes(secret));
     await assert.rejects(runtime.list("windows", manager), (error: unknown) =>
       error instanceof ManagementError && error.code === code &&

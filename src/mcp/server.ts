@@ -59,6 +59,7 @@ export function createLcmMcpServer(client: LcmClient): McpServer {
   const server = new McpServer({ name: "lcm", version: lcmVersion }, {
     instructions: "Manage local Linux/Windows containers through LCM. List approved images before deployment. " +
       "Launch managed containers with create_deployment, not direct docker/wslc run commands, so they automatically share dashboard inventory and lifecycle controls without a separate user registration step. " +
+      "Backend auto-start is headless. Successful create, start, restart and update operations open the LCM dashboard once when at least one targeted platform succeeds; other operations do not open it. " +
       "Build only trusted projects; Dockerfiles and package/build scripts execute code. Review .dockerignore and exclude secrets. " +
       "Builds can generate temporary Dockerfiles for conventional Rust, JavaScript/TypeScript, Kotlin, Dart, Python, Go and C# CLI/server apps on Linux and Windows and select existing compatible builders automatically. " +
       "Linux builds default to Docker Engine inside the configured WSL2 distribution (Ubuntu by default), using its default Docker context/Buildx builder, then image save and WSLc import. Explicit Linux builder overrides retain remote Buildx archive export. Windows Docker-driver builders use legacy Docker build with an explicit context and image save. Build/export verification is not an HTTP runtime test. " +

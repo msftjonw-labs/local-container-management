@@ -97,6 +97,17 @@ function captureWslDocker(config = configuration.parse({}), engine = { os: "linu
   return { builder, commands, paths, recipes, diagnostics };
 }
 
+test("Linux build import and immutable validation use the automatically resolved WSLc default session", async (t) => {
+  const directory = await project(t);
+  const { builder, commands } = captureWslDocker();
+  await builder.build(buildProject.parse({ id: "default-session", projectDirectory: directory, target: "linux" }),
+    "linux", async () => undefined);
+  const runtimeCommands = commands.filter((command) => command.executable === "wslc");
+  assert.ok(runtimeCommands.some((command) => command.args[0] === "load"));
+  assert.ok(runtimeCommands.some((command) => command.args.includes("inspect")));
+  assert.ok(runtimeCommands.every((command) => !command.args.includes("--session")));
+});
+
 test("Linux builds default to WSL2 Docker and map generated recipes, context and archive paths before WSLc import", async (t) => {
   const directory = await project(t, {
     "Cargo.toml": '[package]\nname = "sample"\nversion = "1.0.0"\n',

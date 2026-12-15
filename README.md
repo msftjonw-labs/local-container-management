@@ -68,8 +68,9 @@ Windows machine.
    Remove-Variable key, bytes, credential, rng
    ```
 
-   DPAPI credentials can only be decrypted by the same Windows account that created them. Keep
-   the repository folder in place unless you update `release\LocalContainerManagement.settings.json`.
+   DPAPI credentials can only be decrypted by the same Windows account that created them.
+   Packaging also creates `LCMCredentials.exe`, a .NET Framework DPAPI helper that reads the existing
+   encrypted CLIXML directly. Runtime credential loading does not invoke PowerShell.
 
 4. Launch `release\LocalContainerManagement.exe` using that same account. It runs with the caller's
    permissions, without requesting elevation. The
@@ -78,29 +79,95 @@ Windows machine.
 
 ## 4. How to set up LCM MCP Server in VS Code
 
-1. Build the MCP server:
+1. Package LCM, stop the backend (leave containers running), and stop existing LCM MCP connections.
+   Install once for the current Windows account:
 
    ```powershell
-   npm.cmd run build
+   npm.cmd run management:package
+   npm.cmd run management:install
    ```
 
-2. Open this repository in desktop VS Code on the same Windows machine and account. The checked-in
-   `.vscode/mcp.json` launches `dist/mcp/main.js`; ensure Node.js 24 is on VS Code's PATH.
-3. In the Command Palette, run **MCP: List Servers**, select `lcm`, and start/trust the server.
-   The first tool call starts `LocalContainerManagement.exe` if needed under the current account, without requesting elevation. MCP reads
-   the port and DPAPI credentials from `release\LocalContainerManagement.settings.json`; do not put the
-   management key in the MCP configuration.
+   This installs the backend, bundled MCP server, pinned Node 24 runtime and credential helper under
+   `%LOCALAPPDATA%\LocalContainerManagement`. On first installation it copies the configuration,
+   encrypted credentials and saved deployment state referenced by the release settings, keeping
+   the original files unchanged. All installed settings paths point to the installation, not this
+   repository. Updates preserve installed configuration, credentials and state. Installation refuses
+   to proceed while the backend port is occupied and locks state during migration.
 
-To use LCM from other workspaces, add an `lcm` stdio server to
-`%USERPROFILE%\.copilot\mcp-config.json`, using the absolute paths to `dist\mcp\main.js` and
-`release\LocalContainerManagement.settings.json`.
+   Use `--source-settings <path>` after `npm.cmd run management:install --` to migrate a different
+   installation. Stop using the original backend after migration; it retains a separate copy of state.
+
+2. The installer merges an `lcm` entry into VS Code Stable's user-level
+   `%APPDATA%\Code\User\mcp.json` and `%USERPROFILE%\.copilot\mcp-config.json`, preserving JSONC comments,
+   unrelated servers and timestamped backups. Use `--register vscode`, `copilot` or `none` to select
+   registration targets (default `both`). A registration error is reported explicitly; installed
+   files may already exist, so rerun after resolving permissions rather than deleting user state.
+   Other VS Code editions/custom user-data directories need the equivalent user-level registration.
+   The command uses the installed absolute `node.exe` and `mcp.cjs` paths plus `LCM__Settings`;
+   it does not depend on PATH, the workspace, repository dependencies or a project configuration.
+
+   If a sandbox/proxy prevents the installer from checking the local backend port, installation
+   stops before copying files. Run this one-time setup from a normal terminal, or ask your host
+   administrator to permit the narrowly scoped loopback check; no recurring sandbox disablement
+   is needed for project use when the MCP host grants the installed server its required permissions.
+
+3. In the Command Palette, run **MCP: List Servers**, select `lcm`, and start/trust the user-level
+   server. Remove or disable same-name workspace overrides when using the installed server.
+   The first tool call directly starts `LocalContainerManagement.exe --headless` if needed,
+   without PowerShell, elevation or opening the dashboard. Do not put management keys in MCP settings.
+
+For development, `npm.cmd run build` and the checked-in `.vscode/mcp.json` still support source/dist
+execution; package once to build the native credential helper. Settings discovery uses explicit
+`LCM__Settings` first, then the per-user installation, then the development release settings.
+
+### Host sandbox permissions
+
+Installation and MCP trust do not grant sandbox permissions or bypass organization policies.
+Configure a persistent, narrowly scoped host policy for the installed MCP process to read its own
+settings/encrypted credentials, execute `LCMCredentials.exe`, start the installed backend and connect
+to its loopback port. Ordinary agent shell commands can remain sandboxed. The backend runs with the
+launching account's existing permissions; project build contexts still need explicit authorized
+access. LCM never edits sandbox policy, elevates, changes ACLs or embeds credentials in registration.
+If the host cannot grant these permissions, use an administrator-approved external MCP/backend
+deployment rather than disabling sandbox policies for every project.
 
 ## 5. How to interact with the frontend UI
+
+### Linux WSLc session lifecycle
+
+Leave `wslcSession` unset for normal operation. Without `--session`, WSLc opens or creates
+the current backend account's persistent default session, including after a cold start.
+The same selection is used for image import, validation, inventory and container lifecycle.
+No interactive shell or caller-created named session is required. WSLc, rather than LCM,
+owns the session lifetime and persistent storage.
+
+The old repository configuration pinned `wslc-cli-jonw`, preventing WSLc from creating
+that default session when it was absent. That pin has been removed. Existing installations
+preserve their own configuration: remove `wslcSession` from the configuration referenced
+by their active settings file if it pins the account's default session, then restart LCM.
+Do not remove an intentional custom-session selection without verifying its storage.
+Explicit overrides remain supported and never silently fall back to a different store.
+
+WSLc's default storage is normally under `%LOCALAPPDATA%\wslc\sessions\<resolved-session-name>`
+(subject to WSLc settings). Keep the backend under the same Windows account and elevation
+context to reuse the same store. No disks, images or containers are moved or deleted by
+this change. Actual permission denials remain errors; automatic session creation does
+not bypass sandbox or Windows permissions. Explicit missing sessions are reported as
+`runtime_session_not_found`, separately from `runtime_access_denied`.
 
 The browser dashboard shows runtime availability, containers, deployments, operation
 history, and logs. Use MCP tools to inspect and build/import a local project, then choose
 a configured or imported image in the dashboard to create a Linux, Windows, or combined deployment. Manage deployment lifecycle
 and open the application URLs from the dashboard or successful MCP results.
+
+MCP/API-key create, start, restart and update operations open the dashboard once after at least
+one targeted container launches successfully, including partial Linux/Windows success. Builds,
+inspection, queries, logs, stopping and deletion do not open it. Opening is handled by the backend,
+so it still happens if the MCP caller stops waiting; polling never reopens it. Browser launch
+failures are reported in management logs without changing successful container results.
+Operations from an already-open dashboard do not create extra tabs. Manually launching the
+executable still opens or reopens the dashboard; `--headless` suppresses startup/relaunch opening
+without disabling later action-triggered opening.
 
 Dashboard and MCP deployments share the same Container inventory and lifecycle controls.
 Use MCP `create_deployment` rather than launching containers with direct CLI commands.
@@ -367,7 +434,7 @@ After updating an existing LCM checkout:
    (**MCP: List Servers** in VS Code). Existing stdio processes keep their loaded code until restarted.
    Other workspaces must point to this updated installation's absolute MCP entry point/settings paths.
 
-LCM 1.4.0 advertises build API version 1 and its feature list (including `safe-build-diagnostics`, `windows-docker-runtime` and
+LCM 1.5.0 advertises build API version 1 and its feature list (including `safe-build-diagnostics`, `windows-docker-runtime` and
 `windows-docker-legacy-export`) through the authenticated
 `/v1/backend` and `/v1/build-environment` endpoints. New MCP build/inspection tools check compatibility
 before submitting work. When connected to an older backend, MCP returns `backend_upgrade_required` with restart guidance,

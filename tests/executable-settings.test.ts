@@ -48,14 +48,13 @@ test("packaged credentials require a strong management key and accept safe app e
   }
 });
 
-test("saved credentials use bounded non-interactive PowerShell and validate decrypted output", async () => {
+test("saved credentials use the bounded native DPAPI helper without PowerShell and validate decrypted output", async () => {
   const key = "test-key-with-at-least-32-characters";
   const values = [{ name: "Management__ApiKey", value: key }, { name: "ExampleApp__Mode", value: "production" }];
   const path = "C:\\data\\credentials with spaces.clixml";
   const result = await loadSavedCredentials(path, { SystemRoot: "C:\\Windows" }, async (file, args, options) => {
-    assert.ok(file.endsWith("powershell.exe"));
-    assert.deepEqual(args.slice(0, 4), ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]);
-    assert.equal(args.includes(path), false);
+    assert.ok(file.endsWith("LCMCredentials.exe"));
+    assert.deepEqual(args, []);
     assert.equal(options.env?.LocalContainerManagement__Credentials, path);
     assert.equal(options.shell, false);
     assert.equal(options.windowsHide, true);

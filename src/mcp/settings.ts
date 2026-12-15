@@ -1,7 +1,7 @@
 import { access } from "node:fs/promises";
 import { win32 } from "node:path";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { spawn } from "node:child_process";
+import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
@@ -30,14 +30,23 @@ export async function loadMcpSettings(
   if (env.Management__ApiKey !== undefined && env.LCM__Settings === undefined) {
     return { config: readMcpSettings(env) };
   }
-  const path = env.LCM__Settings ??
-    fileURLToPath(new URL("../../release/LocalContainerManagement.settings.json", import.meta.url));
+  let path = env.LCM__Settings;
+  if (!path && env.LOCALAPPDATA) {
+    const installed = win32.join(env.LOCALAPPDATA, "LocalContainerManagement", "LocalContainerManagement.settings.json");
+    try { await access(installed); path = installed; }
+    catch (error) {
+      if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
+        throw new Error("Cannot access the installed LCM settings. Check the host's sandbox policy and installation permissions.");
+      }
+    }
+  }
+  path ??= fileURLToPath(new URL("../../release/LocalContainerManagement.settings.json", import.meta.url));
   let saved: Awaited<ReturnType<typeof executableSettings>>;
   try {
     saved = await executableSettings(path);
   } catch {
     throw new Error("Cannot load LCM settings. Set LCM__Settings to the running LocalContainerManagement.settings.json file. " +
-      "The default is release/LocalContainerManagement.settings.json beside this application's source/dist folders.");
+      "LCM checks the per-user LocalAppData installation before the development release directory.");
   }
   let key = env.Management__ApiKey;
   if (key === undefined) {
@@ -59,20 +68,16 @@ interface AutoStartRuntime {
   startExecutable(path: string, settingsPath: string): Promise<void>;
 }
 
-type PowerShellRunner = (file: string, args: string[], options: { env: NodeJS.ProcessEnv; windowsHide: boolean; timeout: number }) => Promise<unknown>;
-const execute = promisify(execFile) as PowerShellRunner;
+type ExecutableStarter = (file: string, args: string[], options: SpawnOptions) => ChildProcess;
 
-// Paths travel through environment variables, never through interpolated script text.
-const launchScript = "$ErrorActionPreference = 'Stop'; " +
-  "Start-Process -FilePath $env:LCM_EXECUTABLE -ArgumentList ('--settings \"' + $env:LCM_SETTINGS + '\"') " +
-  "-WindowStyle Hidden";
-
-export async function launchExecutable(path: string, settingsPath: string, run: PowerShellRunner = execute): Promise<void> {
-  const powershell = win32.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+export async function launchExecutable(path: string, settingsPath: string, start: ExecutableStarter = spawn): Promise<void> {
   try {
-    await run(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", launchScript], {
-      env: { ...process.env, LCM_EXECUTABLE: path, LCM_SETTINGS: settingsPath },
-      windowsHide: true, timeout: 120_000
+    await new Promise<void>((resolve, reject) => {
+      const child = start(path, ["--headless", "--settings", settingsPath], {
+        detached: true, stdio: "ignore", windowsHide: true
+      });
+      child.once("error", reject);
+      child.once("spawn", () => { child.unref(); resolve(); });
     });
   } catch {
     throw new Error("LocalContainerManagement.exe could not be started under the current Windows account. Check the executable, settings and data-directory permissions.");

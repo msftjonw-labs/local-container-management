@@ -1,6 +1,6 @@
 {
   "name": "local-container-management-mcp",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -12,7 +12,8 @@
     "management:start": "node dist/management/main.js",
     "management:dev": "node --watch src/management/main.ts",
     "management:package": "node scripts/package-management.mjs",
-    "test": "npm run check && node --test tests/*.test.ts",
+    "management:install": "node scripts/install-user.mjs",
+    "test": "npm run check && node --test tests/*.test.ts tests/*.test.mjs",
     "mcp:start": "node dist/mcp/main.js",
     "mcp:dev": "node src/mcp/main.ts",
     "prereqs:check": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/install-prerequisites.ps1",
@@ -29,6 +30,7 @@
     "@types/node": "^24.19.4",
     "@types/proper-lockfile": "^4.1.4",
     "esbuild": "0.28.2",
+    "jsonc-parser": "3.3.1",
     "node": "24.23.0",
     "postject": "1.0.0-alpha.6",
     "resedit": "3.1.1",

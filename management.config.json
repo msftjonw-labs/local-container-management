@@ -1,6 +1,5 @@
 {
   "namespace": "cross-platform-api",
-  "wslcSession": "wslc-cli-jonw",
   "windowsDockerContext": "lcm-windows",
   "linuxDockerDistribution": "Ubuntu",
   "builders": {},

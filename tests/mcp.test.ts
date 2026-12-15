@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -126,6 +127,25 @@ test("MCP loads the backend port and saved credential automatically without key 
   assert.equal(overridden.config.baseUrl, "http://localhost:9092");
 });
 
+test("MCP discovers per-user settings independently of the workspace and preserves explicit settings overrides", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "mcp-user-install-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const { mkdir } = await import("node:fs/promises");
+  const installed = join(directory, "LocalContainerManagement");
+  await mkdir(installed);
+  const path = join(installed, "LocalContainerManagement.settings.json");
+  const settings = { port: 9092, configFile: "profiles.json", dataDirectory: "state", credentialsFile: "credentials.clixml" };
+  await writeFile(path, JSON.stringify(settings));
+  const loader = async () => [{ name: "Management__ApiKey", value: apiKey }];
+  const loaded = await loadMcpSettings({ LOCALAPPDATA: directory }, loader);
+  assert.equal(loaded.settingsPath, path);
+  assert.equal(loaded.config.baseUrl, "http://127.0.0.1:9092");
+  const explicit = join(directory, "explicit.json");
+  await writeFile(explicit, JSON.stringify({ ...settings, port: 9093 }));
+  const overridden = await loadMcpSettings({ LOCALAPPDATA: directory, LCM__Settings: explicit }, loader);
+  assert.equal(overridden.config.baseUrl, "http://127.0.0.1:9093");
+});
+
 test("MCP preserves explicit environment credentials without silently falling back", async (t) => {
   const neverLoad = async () => assert.fail("Environment credentials must not read saved secrets.");
   assert.equal((await loadMcpSettings({ Management__ApiKey: apiKey }, neverLoad)).config.apiKey, apiKey);
@@ -170,24 +190,26 @@ test("MCP auto-start launches the executable, then waits for health", async () =
   }]);
 });
 
-test("MCP auto-start runs as the current user with paths passed as environment values", async () => {
-  const calls: { args: string[]; env: NodeJS.ProcessEnv }[] = [];
+test("MCP auto-start directly spawns a headless backend without a shell or PowerShell", async (t) => {
   const executablePath = "C:\\Program Files\\LCM\\LocalContainerManagement.exe";
   const settingsPath = "C:\\LCM Data\\settings $(calc).json";
-  await launchExecutable(executablePath, settingsPath, async (_file, args, options) => {
-    calls.push({ args, env: options.env });
-    return undefined;
+  const child = new ChildProcess();
+  const unref = t.mock.method(child, "unref", () => undefined);
+  let launches = 0;
+  await launchExecutable(executablePath, settingsPath, (file, args, options) => {
+    launches++;
+    assert.equal(file, executablePath);
+    assert.deepEqual(args, ["--headless", "--settings", settingsPath]);
+    assert.deepEqual(options, { detached: true, stdio: "ignore", windowsHide: true });
+    queueMicrotask(() => child.emit("spawn"));
+    return child;
   });
-  assert.equal(calls.length, 1);
-  const script = calls[0]!.args.at(-1)!;
-  assert.doesNotMatch(script, /-Verb|RunAs/);
-  assert.equal(script.includes(executablePath) || script.includes(settingsPath), false);
-  assert.equal(calls[0]!.env.LCM_EXECUTABLE, executablePath);
-  assert.equal(calls[0]!.env.LCM_SETTINGS, settingsPath);
+  assert.equal(launches, 1);
+  assert.equal(unref.mock.callCount(), 1);
 });
 
 test("MCP auto-start reports current-account launch failures without leaking process output", async () => {
-  await assert.rejects(launchExecutable("C:\\LCM\\LocalContainerManagement.exe", "C:\\LCM\\settings.json", async () => {
+  await assert.rejects(launchExecutable("C:\\LCM\\LocalContainerManagement.exe", "C:\\LCM\\settings.json", () => {
     throw new Error("The operation was canceled by the user.");
   }), (error: unknown) => error instanceof Error && /current Windows account/.test(error.message) &&
     !error.message.includes("canceled"));

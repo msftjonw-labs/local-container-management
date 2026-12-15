@@ -14,7 +14,8 @@ import { buildCommandRunner } from "./build-diagnostics.ts";
 
 export async function startManagement(
   env: NodeJS.ProcessEnv = process.env,
-  openDashboard?: (url: string) => Promise<void>
+  openDashboard?: (url: string) => Promise<void>,
+  launchOnStart = true
 ): Promise<void> {
   const settings = z.object({
     Management__ApiKey: z.string().refine((value) => value.trim().length >= 32, "Use a management API key of at least 32 non-blank characters."),
@@ -45,7 +46,7 @@ export async function startManagement(
     await openDashboard(`http://127.0.0.1:${settings.Management__Port}/#launch=${sessions.launchToken()}`);
   };
   let fatal = false;
-  const consoleInput = openDashboard && process.stdin.isTTY ? createInterface({ input: process.stdin }) : undefined;
+  const consoleInput = openDashboard && launchOnStart && process.stdin.isTTY ? createInterface({ input: process.stdin }) : undefined;
   let running: { server: ReturnType<typeof createManagementApi>; service: ManagementService; store: ManagementStore } | undefined;
   let stopping: Promise<void> | undefined;
   let lifecyclePending = false;
@@ -159,7 +160,7 @@ export async function startManagement(
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
     process.on(signal, () => { void shutdown().catch(fail); });
   }
-  if (openDashboard) {
+  if (openDashboard && launchOnStart) {
     const tryLaunch = async () => {
       try {
         await launch();

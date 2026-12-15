@@ -210,7 +210,7 @@ export function createManagementApi(
       json(response, 201, await service.adopt(adoptDeployment.parse(await body(request))));
     } else if (method === "POST" && path === "/v1/deployments") {
       z.strictObject({}).parse(query);
-      accepted(response, await service.create(createDeployment.parse(await body(request))));
+      accepted(response, await service.create(createDeployment.parse(await body(request)), key ? openBrowser : undefined));
     } else if (method === "GET" && path === "/v1/operations") {
       z.strictObject({}).parse(query);
       json(response, 200, await service.operations());
@@ -233,7 +233,7 @@ export function createManagementApi(
         json(response, 200, await service.deployment(id));
       } else if (!action && method === "PATCH") {
         z.strictObject({}).parse(query);
-        accepted(response, await service.update(id, updateDeployment.parse(await body(request))));
+        accepted(response, await service.update(id, updateDeployment.parse(await body(request)), key ? openBrowser : undefined));
       } else if (!action && method === "DELETE") {
         const input = z.strictObject({ target }).parse(query);
         accepted(response, await service.action(id, "delete", input.target));
@@ -247,7 +247,7 @@ export function createManagementApi(
         json(response, 200, await service.logSnapshot(id, input.platform, input.tail));
       } else if ((action === "start" || action === "stop" || action === "restart") && method === "POST") {
         z.strictObject({}).parse(query);
-        accepted(response, await service.action(id, action, targetRequest.parse(await body(request)).target));
+        accepted(response, await service.action(id, action, targetRequest.parse(await body(request)).target, key ? openBrowser : undefined));
       } else {
         throw new ManagementError(404, "not_found", "Endpoint does not exist.");
       }

@@ -189,6 +189,74 @@ async function fixture(
   };
 }
 
+test("API launches open the dashboard once after completion; reads, stop, delete and dashboard actions do not", async (t) => {
+  let opened = 0;
+  const f = await fixture(t, config, undefined, async () => { opened++; });
+  let release!: () => void;
+  f.runtime.gate = new Promise<void>((resolve) => { release = resolve; });
+  const created = await f.request("/v1/deployments", "POST", { id: "launch", profile: "demo", target: "both" });
+  await f.request("/v1/deployments");
+  await f.request("/v1/containers?target=both");
+  await f.request("/v1/build-environment?target=both");
+  assert.equal(opened, 0, "Opening must wait for container readiness, not submission.");
+  release();
+  const completed = await f.complete(created);
+  assert.equal(completed.status, "succeeded");
+  await t.waitFor(() => opened === 1);
+  await f.request(`/v1/operations/${completed.id}`);
+  await f.request(`/v1/operations/${completed.id}`);
+  assert.equal(opened, 1, "Polling must not open additional tabs.");
+  await f.complete(await f.request("/v1/deployments/launch/stop", "POST", { target: "both" }));
+  assert.equal(opened, 1);
+  await f.complete(await f.request("/v1/deployments/launch/start", "POST", { target: "both" }));
+  await t.waitFor(() => opened === 2);
+  await f.complete(await f.request("/v1/deployments/launch", "PATCH", { profile: "next", target: "both" }));
+  await t.waitFor(() => opened === 3);
+  await f.complete(await f.request("/v1/deployments/launch/restart", "POST", { target: "both" }));
+  await t.waitFor(() => opened === 4);
+  await f.complete(await f.request("/v1/deployments/launch?target=both", "DELETE"));
+  assert.equal(opened, 4);
+
+  const signIn = await f.fetch(`${f.base}/v1/session`, {
+    method: "POST", headers: { Origin: f.base, "Content-Type": "application/json" },
+    body: JSON.stringify({ launchToken: f.sessions.launchToken() })
+  });
+  assert.equal(signIn.status, 200);
+  const cookie = signIn.headers.get("set-cookie")!.split(";")[0]!;
+  await f.complete(await f.fetch(`${f.base}/v1/deployments`, {
+    method: "POST", headers: { Cookie: cookie, Origin: f.base, "Content-Type": "application/json" },
+    body: JSON.stringify({ id: "from-dashboard", profile: "demo", target: "linux" })
+  }));
+  await f.service.close();
+  assert.equal(opened, 4, "An already-open dashboard must not open another tab.");
+});
+
+test("partial launches open the dashboard but fully failed launches do not", async (t) => {
+  let opened = 0;
+  const f = await fixture(t, config, undefined, async () => { opened++; });
+  f.runtime.failWindows = true;
+  const partial = await f.complete(await f.request("/v1/deployments", "POST", { id: "partial", profile: "demo", target: "both" }));
+  assert.equal(partial.status, "partial");
+  await t.waitFor(() => opened === 1);
+  f.runtime.failValidation = true;
+  const failed = await f.complete(await f.request("/v1/deployments", "POST", { id: "failed", profile: "demo", target: "windows" }));
+  assert.equal(failed.status, "failed");
+  await f.service.close();
+  assert.equal(opened, 1);
+});
+
+test("browser launch failures are reported in management logs without failing container operations", async (t) => {
+  const f = await fixture(t, config, undefined, async () => {
+    throw new ManagementError(503, "browser_unavailable", "Default browser is unavailable.");
+  });
+  const completed = await f.complete(await f.request("/v1/deployments", "POST", { id: "launch", profile: "demo", target: "linux" }));
+  assert.equal(completed.status, "succeeded");
+  await t.waitFor(async () => (await f.service.logSnapshot("launch", "linux", 100)).management.some(
+    (entry) => entry.level === "error" && entry.message.includes("dashboard could not be opened (browser_unavailable)")));
+  const next = await f.complete(await f.request("/v1/deployments", "POST", { id: "next", profile: "demo", target: "windows" }));
+  assert.equal(next.status, "succeeded");
+});
+
 test("management API rejects unauthorized, duplicate-key, cross-origin and DNS-rebinding requests", async (t) => {
   const { base, fetch, agent } = await fixture(t);
   assert.equal((await fetch(`${base}/healthz`)).status, 200);

@@ -310,21 +310,22 @@ export class ManagementService {
     }
   }
 
-  create(input: CreateDeployment): Promise<Operation> {
-    return this.submit(input.id, "create", input.target, input);
+  create(input: CreateDeployment, onLaunched?: () => Promise<void>): Promise<Operation> {
+    return this.submit(input.id, "create", input.target, input, onLaunched);
   }
 
-  update(id: string, input: UpdateDeployment): Promise<Operation> {
-    return this.submit(id, "update", input.target, input);
+  update(id: string, input: UpdateDeployment, onLaunched?: () => Promise<void>): Promise<Operation> {
+    return this.submit(id, "update", input.target, input, onLaunched);
   }
 
-  action(id: string, action: "delete" | "start" | "stop" | "restart", target: Target): Promise<Operation> {
-    return this.submit(id, action, target);
+  action(id: string, action: "delete" | "start" | "stop" | "restart", target: Target, onLaunched?: () => Promise<void>): Promise<Operation> {
+    return this.submit(id, action, target, undefined, onLaunched);
   }
 
   private async submit(
     id: string, action: Action, target: Target,
-    input?: { profile?: string; linuxHostPort?: number }
+    input?: { profile?: string; linuxHostPort?: number },
+    onLaunched?: () => Promise<void>
   ): Promise<Operation> {
     if (!this.accepting) throw new ManagementError(503, "service_unavailable", "The management service is stopping or requires recovery.");
     if (target === "windows" && input?.linuxHostPort !== undefined) {
@@ -388,7 +389,7 @@ export class ManagementService {
       state.operations.push(entry);
       return entry;
     });
-    const task = this.queue.then(() => this.execute(operation.id));
+    const task = this.queue.then(() => this.execute(operation.id, onLaunched));
     this.queue = task.catch((error: unknown) => {
       this.accepting = false;
       this.failed = true;
@@ -397,7 +398,7 @@ export class ManagementService {
     return operation;
   }
 
-  private async execute(operationId: string): Promise<void> {
+  private async execute(operationId: string, onLaunched?: () => Promise<void>): Promise<void> {
     // A prior persistence failure must stop subsequent queued runtime mutations.
     if (this.failed) return;
     await this.store.change((state) => {
@@ -473,14 +474,28 @@ export class ManagementService {
         savedDeployment.updatedAt = new Date().toISOString();
       });
     }
-    await this.store.change((next) => {
+    const completed = await this.store.change((next) => {
       const saved = next.operations.find((entry) => entry.id === operationId);
       if (!saved) throw new Error("Operation is missing.");
       const successes = saved.results.filter((entry) => entry.status === "succeeded").length;
       saved.status = successes === saved.results.length ? "succeeded" : successes === 0 ? "failed" : "partial";
       saved.finishedAt = new Date().toISOString();
       next.deployments = next.deployments.filter((entry) => Object.keys(entry.instances).length > 0);
+      return saved;
     });
+    if (onLaunched && ["create", "start", "restart", "update"].includes(completed.action) &&
+        completed.results.some((result) => result.status === "succeeded")) {
+      try {
+        await onLaunched();
+      } catch (error) {
+        const failure = publicError(error);
+        console.error(`Containers launched but the dashboard could not be opened (${failure.code}).`);
+        for (const result of completed.results.filter((entry) => entry.status === "succeeded")) {
+          this.events.record("error", `Containers launched but the dashboard could not be opened (${failure.code}): ${failure.message}`,
+            completed.deploymentId, result.platform);
+        }
+      }
+    }
   }
 
   async inventory(target: Target, deploymentId?: string) {

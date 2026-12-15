@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
@@ -28,6 +28,17 @@ async function main() {
   await mkdir(output, { recursive: true });
   const work = await mkdtemp(join(tmpdir(), "local-container-management-build-"));
   try {
+    const helper = join(work, "LCMCredentials.exe");
+    const compiler = join(process.env.SystemRoot ?? "C:\\Windows", "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
+    await execute(compiler, ["/nologo", "/target:exe", "/optimize+", `/out:${helper}`,
+      "/reference:System.Security.dll", "/reference:System.Xml.Linq.dll", "/reference:System.Runtime.Serialization.dll",
+      join(root, "scripts", "Credentials.cs")], { timeout: 30_000 });
+    const mcp = await build({
+      absWorkingDir: root, entryPoints: ["src/mcp/main.ts"], outfile: join(work, "mcp.cjs"),
+      bundle: true, platform: "node", target: "node24", format: "cjs", metafile: true, legalComments: "eof",
+      define: { "import.meta.url": "mcpModuleUrl" },
+      banner: { js: 'const mcpModuleUrl = require("node:url").pathToFileURL(__filename).href;' }
+    });
     const bundle = join(work, "management.cjs");
     const result = await build({
       absWorkingDir: root,
@@ -79,7 +90,7 @@ async function main() {
     assert.ok(verifiedResources.entries.some((entry) => entry.type === 10 && entry.id === "NODE_SEA_BLOB"));
     assert.ok(binary.includes(Buffer.from(`${fuse}:1`)), "SEA activation fuse was lost.");
 
-    const notices = await licenseNotices(Object.keys(result.metafile.inputs), runtime);
+    const notices = await licenseNotices([...new Set([...Object.keys(result.metafile.inputs), ...Object.keys(mcp.metafile.inputs)])], runtime);
     await writeFile(join(output, "THIRD-PARTY-NOTICES.txt"), notices);
     const settings = {
       port: 9091,
@@ -96,6 +107,9 @@ async function main() {
     }
     await writeFile(join(output, "LocalContainerManagement.exe.tmp"), binary);
     await rename(join(output, "LocalContainerManagement.exe.tmp"), join(output, "LocalContainerManagement.exe"));
+    await copyFile(helper, join(output, "LCMCredentials.exe"));
+    await copyFile(join(work, "mcp.cjs"), join(output, "mcp.cjs"));
+    await copyFile(runtime, join(output, "node.exe"));
     const sha256 = createHash("sha256").update(binary).digest("hex");
     await writeFile(join(output, "LocalContainerManagement.exe.sha256"), `${sha256}  LocalContainerManagement.exe\n`);
     console.info(`Built ${join(output, "LocalContainerManagement.exe")} (${binary.length} bytes).`);

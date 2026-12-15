@@ -22,7 +22,10 @@ function commandFailureMessage(command: Command, code: string): string {
   if (command.executable === "wslc") {
     const index = command.args.indexOf("--session");
     const session = index >= 0 ? command.args[index + 1] : undefined;
-    const selection = session && /^[a-z][a-z0-9-]{0,39}$/.test(session) ? ` The configured WSLc session is '${session}'; verify it exists and is reachable under the backend's Windows account.` : "";
+    const selection = session && /^[a-z][a-z0-9-]{0,39}$/.test(session)
+      ? ` The configured WSLc session is '${session}'; explicit sessions must already exist under the backend's account. For the per-user default store, omit wslcSession so WSLc can open or create its persistent default session. Do not remove a custom session override without checking its storage.`
+      : " WSLc opens or creates the backend account's persistent default session. Its identity and storage depend on the account and elevation context.";
+    if (code === "runtime_session_not_found") return `The explicitly selected WSLc session does not exist.${selection}`;
     return `${reason} Check WSL 2.9.3 or later (wsl --version), wslc installation/help (wslc --help), and WSL service/session connectivity.${selection} Re-run the same inventory under that account. BuildKit compilation is separate from WSLc image import and container execution.`;
   }
   if (command.args[0] === "--context") return `${reason} Check the configured Windows Docker context, its Docker Engine service, Windows-container mode, and named-pipe permissions for the backend account. Use docker --context <configured-context> info under the same account. Docker access is privileged; VS Code and LCM do not need elevation when that account has engine access.`;
@@ -41,6 +44,7 @@ export function commandRunner(timeout: number): Runner {
           /E_ACCESSDENIED|access is denied|permission denied/i.test(stderr);
         const code = error.killed ? "runtime_timeout"
           : denied ? "runtime_access_denied"
+          : command.executable === "wslc" && /WSLC_E_SESSION_NOT_FOUND/.test(stderr + stdout) ? "runtime_session_not_found"
           : error.code === "ENOENT" ? "runtime_not_found"
           : error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ? "runtime_output_limit"
           : "runtime_command_failed";

@@ -1,5 +1,6 @@
 import { dirname, join, resolve } from "node:path";
 import { getAssetKeys, isSea } from "node:sea";
+import { parseArgs } from "node:util";
 import { startManagement } from "./app.ts";
 import { dashboardAsset } from "./assets.ts";
 import { executableSettings } from "./executable-settings.ts";
@@ -20,10 +21,10 @@ async function main(): Promise<void> {
     console.info(JSON.stringify({ status: "ok", node: process.version, embeddedDashboard: true }));
     return;
   }
-  if (!(args.length === 0 || (args.length === 2 && args[0] === "--settings" && args[1]))) {
-    throw new Error("Usage: LocalContainerManagement.exe [--settings <external-settings.json>]");
-  }
-  const path = resolve(args[1] ?? join(dirname(process.execPath), "LocalContainerManagement.settings.json"));
+  const { values: options } = parseArgs({
+    args, options: { settings: { type: "string" }, headless: { type: "boolean", default: false } }
+  });
+  const path = resolve(options.settings ?? join(dirname(process.execPath), "LocalContainerManagement.settings.json"));
   const settings = await executableSettings(path);
   installDiagnostics(settings.dataDirectory);
   const values = await loadSavedCredentials(settings.credentialsFile);
@@ -31,8 +32,8 @@ async function main(): Promise<void> {
   process.env.Management__Port = String(settings.port);
   process.env.Management__Config = settings.configFile;
   process.env.Management__Directory = settings.dataDirectory;
-  if (await reopenDashboard(settings.port, process.env.Management__ApiKey!)) return;
-  await startManagement(process.env, openDashboard);
+  if (await reopenDashboard(settings.port, process.env.Management__ApiKey!, !options.headless)) return;
+  await startManagement(process.env, openDashboard, !options.headless);
 }
 
 void main().catch(async (error: unknown) => {
