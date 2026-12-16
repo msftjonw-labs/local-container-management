@@ -47,6 +47,18 @@ class FakeRuntime implements Runtime {
   logsFailure = false;
   gate: Promise<void> = Promise.resolve();
   async images(platform: Platform): Promise<string[]> { return [`demo-${platform}:local`]; }
+  imageReferences = ["unused:local"];
+  removedImages: string[] = [];
+  missingImagePlatforms = new Set<Platform>();
+  async imageIdentity() { return { id: `sha256:${"a".repeat(64)}`, references: this.imageReferences }; }
+  async imageInventory(platform: Platform) {
+    if (platform === "windows" && this.failWindows) throw new ManagementError(502, "runtime_access_denied", "Windows unavailable.");
+    return this.missingImagePlatforms.has(platform) ? [] : [{ ...await this.imageIdentity(), inUse: false }];
+  }
+  async removeImage(platform: Platform, id: string) {
+    this.removedImages.push(`${platform}:${id}`);
+    this.missingImagePlatforms.add(platform);
+  }
   async adopt(platform: Platform, containerId: string): Promise<Instance> {
     const container = [...this.containers.values()].find((entry) => entry.id === containerId && entry.platform === platform);
     if (!container) throw new ManagementError(404, "container_missing", "Container does not exist.");
@@ -136,6 +148,7 @@ async function fixture(
   };
   const localFetch = (url: string, init: RequestInit = {}): Promise<Response> => new Promise((resolve, reject) => {
     const headers = Object.fromEntries(new Headers(init.headers).entries());
+    if (typeof init.body === "string") headers["content-length"] = String(Buffer.byteLength(init.body));
     const request = httpRequest(url, { agent, method: init.method, headers }, (response) => {
       const chunks: Buffer[] = [];
       response.on("data", (chunk: Buffer) => chunks.push(chunk));
@@ -681,6 +694,179 @@ test("adoption persists the existing identity without replacing it and enables d
   assert.equal(runtime.containers.size, 1);
   assert.equal((await complete(await request("/v1/deployments/adopted?target=windows", "DELETE"))).status, "succeeded");
   assert.equal(runtime.containers.size, 0);
+});
+
+test("image inventory merges both runtimes and catalog metadata, filters platforms and reports missing/unavailable images", async (t) => {
+  const f = await fixture(t);
+  const digest = `sha256:${"d".repeat(64)}`;
+  f.runtime.imageReferences.push(`unused@${digest}`);
+  const imported = { image: "unused:local", resolvedImage: `sha256:${"a".repeat(64)}`, pull: false, environment: {} };
+  await f.store.change((state) => {
+    state.catalog.saved = { description: "Test image", linux: imported, windows: imported };
+    state.catalog.missing = { description: "Not cached", linux: { ...imported, image: "gone:old", resolvedImage: `sha256:${"b".repeat(64)}` } };
+  });
+  const response = await f.request("/v1/image-inventory");
+  assert.equal(response.status, 200);
+  const data = await response.json();
+  assert.deepEqual(data.runtimes.map((entry: { platform: string }) => entry.platform), ["linux", "windows"]);
+  const row = data.runtimes[0].images.find((entry: { name: string }) => entry.name === "unused");
+  assert.equal(row.status, "registered");
+  assert.equal(row.target, "linux");
+  assert.ok(row.tagDigest.includes(digest));
+  assert.match(row.details, /saved; Test image/);
+  assert.equal(data.runtimes[0].images.find((entry: { name: string }) => entry.name === "gone").status, "missing");
+  for (const os of ["linux", "windows"]) {
+    const filtered = await (await f.request(`/v1/image-inventory?target=${os}`)).json();
+    assert.deepEqual(filtered.runtimes.map((entry: { platform: string }) => entry.platform), [os]);
+    assert.ok(filtered.runtimes[0].images.every((entry: { target: string }) => entry.target === os));
+  }
+  await f.complete(await f.request("/v1/deployments", "POST", { id: "uses-image", profile: "saved", target: "linux" }));
+  const used = await (await f.request("/v1/image-inventory?target=linux")).json();
+  assert.equal(used.runtimes[0].images[0].status, "in-use");
+  f.runtime.failWindows = true;
+  const partial = await (await f.request("/v1/image-inventory")).json();
+  assert.equal(partial.runtimes[0].available, true);
+  assert.equal(partial.runtimes[1].available, false);
+  assert.equal(partial.runtimes[1].error.code, "runtime_access_denied");
+  assert.ok(partial.runtimes[1].images.every((entry: { status: string }) => entry.status === "unavailable"));
+});
+
+test("combined image deletion removes matching platform registrations, preserves the other OS and cleans stale entries", async (t) => {
+  const f = await fixture(t);
+  const imported = { image: "unused:local", resolvedImage: `sha256:${"a".repeat(64)}`, pull: false, environment: {} };
+  await f.store.change((state) => {
+    state.catalog.saved = { description: "", linux: imported, windows: imported };
+    state.catalog.alias = { description: "", linux: imported };
+    state.catalog.unrelated = { description: "", linux: { ...imported, resolvedImage: `sha256:${"b".repeat(64)}` } };
+  });
+  const response = await f.request("/v1/images", "DELETE", { image: "unused:local", platform: "linux" });
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).unregistered, ["saved", "alias"]);
+  const state = await f.store.read();
+  assert.equal(state.catalog.saved?.linux, undefined);
+  assert.equal(state.catalog.saved?.windows?.resolvedImage, imported.resolvedImage);
+  assert.equal(state.catalog.alias, undefined);
+  assert.ok(state.catalog.unrelated?.linux, "A reused tag must not remove a differently pinned catalog image.");
+  assert.deepEqual(f.runtime.removedImages, [`linux:${imported.resolvedImage}`]);
+  const windows = await f.request("/v1/images", "DELETE", { image: imported.resolvedImage, platform: "windows" });
+  assert.equal(windows.status, 200);
+  assert.equal((await f.store.read()).catalog.saved, undefined);
+  const stale = await f.request("/v1/images", "DELETE", { image: `sha256:${"b".repeat(64)}`, platform: "linux" });
+  assert.equal(stale.status, 200);
+  assert.equal((await stale.json()).runtimeRemoved, false);
+  assert.equal((await f.store.read()).catalog.unrelated, undefined);
+  assert.equal(f.runtime.removedImages.length, 2);
+});
+
+test("combined image deletion protects deployments/configuration and validates explicit platform and identity", async (t) => {
+  const f = await fixture(t);
+  const remove = (image = "unused:local", platform = "linux") =>
+    f.request("/v1/images", "DELETE", { image, platform });
+  assert.equal((await f.request("/v1/images", "DELETE", { image: "unused:local" })).status, 400);
+  assert.equal((await remove("unused:local", "both")).status, 400);
+  assert.equal((await remove("abc123")).status, 400);
+  assert.equal((await remove("missing:local")).status, 404);
+  const unauthorized = await f.fetch(`${f.base}/v1/images`, {
+    method: "DELETE", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ image: "unused:local", platform: "linux" })
+  });
+  assert.equal(unauthorized.status, 401);
+  f.runtime.imageReferences = ["docker.io/library/demo-linux:local", "unused:local"];
+  assert.equal((await remove()).status, 409, "Configured aliases must be protected.");
+  const implicit = await fixture(t, configuration.parse({ profiles: { implicit: { linux: { image: "app" } } } }));
+  implicit.runtime.imageReferences = ["index.docker.io/library/app:latest"];
+  assert.equal((await implicit.request("/v1/images", "DELETE", {
+    image: `sha256:${"a".repeat(64)}`, platform: "linux"
+  })).status, 409, "Implicit latest and Docker Hub aliases in existing configuration must be protected.");
+  f.runtime.imageReferences = ["unused:local"];
+  await f.store.change((state) => {
+    state.catalog.saved = { description: "", linux: {
+      image: "old-tag:local", resolvedImage: `sha256:${"a".repeat(64)}`, pull: false, environment: {}
+    } };
+  });
+  await f.complete(await f.request("/v1/deployments", "POST", { id: "using", profile: "saved", target: "linux" }));
+  assert.equal((await remove()).status, 409);
+  assert.equal(f.runtime.removedImages.length, 0);
+  assert.ok((await f.store.read()).catalog.saved);
+  const external: ContainerView = {
+    id: "c".repeat(64), name: "adopted-image-user", platform: "linux", image: "other-tag:local",
+    managed: false, running: false, state: "exited", health: null
+  };
+  f.runtime.containers.set(external.name, external);
+  await f.service.adopt({ id: "adopted-user", platform: "linux", containerId: external.id });
+  assert.equal((await remove()).status, 409, "Stopped adopted deployments must protect their pinned images.");
+  assert.equal(f.runtime.removedImages.length, 0);
+});
+
+test("image deletion refuses active builds/operations and leaves state intact on runtime failure", async (t) => {
+  const f = await fixture(t);
+  const image = { image: "unused:local", resolvedImage: `sha256:${"a".repeat(64)}`, pull: false, environment: {} };
+  await f.store.change((state) => {
+    state.catalog.pending = { description: "", linux: image };
+    state.builds.push({
+      id: "12345678-1234-4234-8234-123456789012", imageId: "pending", projectDirectory: "C:\\project",
+      target: "linux", input: { id: "pending", projectDirectory: "C:\\project", target: "linux" },
+      status: "queued", createdAt: new Date().toISOString(), results: [{ platform: "linux", status: "pending", stage: "queued" }]
+    });
+  });
+  const busy = await f.request("/v1/images", "DELETE", { image: "unused:local", platform: "linux" });
+  assert.equal(busy.status, 409);
+  assert.equal((await busy.json()).code, "image_busy");
+  await f.store.change((state) => {
+    state.builds[0]!.status = "failed";
+    state.operations.push({
+      id: "12345678-1234-4234-8234-123456789013", deploymentId: "queued", target: "linux", action: "create",
+      status: "queued", createdAt: new Date().toISOString(), results: [{ platform: "linux", status: "pending" }]
+    });
+  });
+  const remove = () => f.request("/v1/images", "DELETE", { image: "unused:local", platform: "linux" });
+  assert.equal((await remove()).status, 409);
+  await f.store.change((state) => { state.operations[0]!.status = "failed"; });
+  f.runtime.removeImage = async () => { throw new ManagementError(502, "runtime_command_failed", "Runtime refused deletion."); };
+  const before = await f.store.read();
+  const failure = await remove();
+  assert.equal(failure.status, 502);
+  assert.equal((await failure.json()).code, "runtime_command_failed");
+  assert.deepEqual(await f.store.read(), before);
+  assert.deepEqual(f.runtime.removedImages, []);
+});
+
+test("combined image deletion resolves registry digests and rejects ambiguous matches", async (t) => {
+  const f = await fixture(t);
+  const digest = `sha256:${"d".repeat(64)}`;
+  f.runtime.imageReferences = ["unused:local", `unused@${digest}`];
+  const result = await f.request("/v1/images", "DELETE", { image: digest, platform: "linux" });
+  assert.equal(result.status, 200);
+  assert.deepEqual(f.runtime.removedImages, [`linux:sha256:${"a".repeat(64)}`]);
+  f.runtime.imageInventory = async () => ["a", "b"].map((char) => ({
+    id: `sha256:${char.repeat(64)}`, references: [`unused@${digest}`], inUse: false
+  }));
+  const ambiguous = await f.request("/v1/images", "DELETE", { image: digest, platform: "windows" });
+  assert.equal(ambiguous.status, 409);
+  assert.equal((await ambiguous.json()).code, "image_ambiguous");
+  assert.equal(f.runtime.removedImages.length, 1);
+});
+
+test("combined image deletion explicitly reports catalog persistence failure after native removal", async (t) => {
+  const f = await fixture(t);
+  await f.store.change((state) => {
+    state.catalog.saved = { description: "", linux: {
+      image: "unused:local", resolvedImage: `sha256:${"a".repeat(64)}`, pull: false, environment: {}
+    } };
+  });
+  const change = f.store.change.bind(f.store);
+  f.store.change = (update) => change(async (state) => {
+    const result = await update(state);
+    if (f.runtime.removedImages.length) throw new Error("Simulated persistence failure.");
+    return result;
+  });
+  const response = await f.request("/v1/images", "DELETE", { image: "unused:local", platform: "linux" });
+  assert.equal(response.status, 500);
+  const error = await response.json();
+  assert.equal(error.code, "image_catalog_update_failed");
+  assert.match(error.title, /runtime image was deleted/);
+  assert.ok((await f.store.read()).catalog.saved);
+  assert.equal(f.runtime.removedImages.length, 1);
 });
 
 test("container CLI inspects, adopts and controls the selected existing identity through the shared API", async (t) => {

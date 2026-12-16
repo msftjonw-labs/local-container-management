@@ -7,6 +7,15 @@ export type Target = z.infer<typeof target>;
 export const identifier = z.string().regex(/^[a-z][a-z0-9-]{0,39}$/);
 const port = z.number().int().min(1024).max(65535);
 const image = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._:/@-]{0,255}$/);
+export const runtimeImageId = z.string().regex(/^sha256:[a-f0-9]{64}$/);
+export const deleteImage = z.strictObject({
+  platform,
+  image: image.refine((value) => /^(?:sha256:)?[a-f0-9]{64}$/.test(value) ||
+    (!/^(?:sha256:)?[a-f0-9]+$/.test(value) && !value.startsWith("sha256:") &&
+      (value.includes("@") || value.slice(value.lastIndexOf("/") + 1).includes(":"))),
+    "Use a full image ID or exact image reference including its tag/digest.")
+});
+export type DeleteImage = z.infer<typeof deleteImage>;
 const variable = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/);
 const builderName = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/);
 const runtimeProfile = z.strictObject({

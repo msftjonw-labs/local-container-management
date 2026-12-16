@@ -180,8 +180,12 @@ It never changes the selected Windows account, elevates, or bypasses a sandbox.
 & $lcm setup --register both                 # Repair user MCP registration after installation
 & $lcm project inspect 'C:\src\my-api' --target linux
 & $lcm project build 'C:\src\my-api' --id my-api --target linux --no-wait --json
-& $lcm image list                           # Approved configured/imported images
-& $lcm image list --platform windows        # Also show the Windows runtime image cache
+& $lcm image list                           # Linux and Windows image inventory
+& $lcm image list --platform linux          # Linux images only
+& $lcm image list --platform windows        # Windows images only
+& $lcm image list --no-trunc                # Show full image references
+& $lcm image delete 'app:old' --platform linux
+& $lcm image delete 'app@sha256:<full-digest>' --platform windows
 & $lcm deployment create my-api --image my-api --target linux --dashboard never
 & $lcm deployment list
 & $lcm deployment show my-api
@@ -236,6 +240,41 @@ discarding them. Already-managed containers are rejected. Adoption returns the d
 (no queued job or `--no-wait`) and does not open the dashboard. No runtime namespace is created.
 The existing `container logs` command continues to take a **managed deployment ID**, not a runtime
 container ID/name.
+
+`image list` shows Linux and Windows runtime images merged with configured/imported catalog metadata.
+Use `--platform linux` or `--platform windows` to query only that runtime. Human output includes
+NAME, TAG/DIGEST, STATUS, and TARGET, without a details column. Human tag/digest values are limited
+to 48 characters by default (45 characters plus `...` when shortened). Add `--no-trunc` to either
+image command to show full tag/digest and image-ID values; JSON always preserves full values.
+The NAME column hides the generated `local-container-management/` prefix (including Docker Hub's
+registry prefix) unless shortening would make different image names ambiguous on the same platform.
+This is display-only: `image list --no-trunc` and JSON keep canonical references for exact deletion targets;
+JSON also retains image IDs and catalog metadata. Untagged images show their immutable ID, not a fabricated registry
+digest. Status is `available` for runtime-only images, `registered` for catalog/configured images,
+`in-use` for deployment/container references, `missing` for entries absent from a reachable runtime,
+or `unavailable` when a runtime cannot be queried. Errors remain visible alongside the other OS's
+inventory; configured/imported images are not falsely reported missing when the runtime is offline.
+
+`image delete <tag/digest> --platform linux|windows` removes an unused runtime image and automatically
+unregisters all matching imported entries for that platform. It preserves the other platform in
+multi-platform entries and removes an entry only when neither platform remains. Supply an exact
+`repository:tag`, `repository@sha256:<digest>`, full registry digest, or full image ID. Ambiguous
+digests and abbreviated IDs are rejected. There is no `--scope` option or separate unregister step.
+Use `image list --no-trunc` to copy a deletion target; truncated display values are not selectors.
+An imported entry pinned to a different image is not removed merely because its old tag was reused.
+
+Deployment references and running/stopped containers still block deletion. Configured profiles
+are read-only and protect their images; remove them deliberately from backend configuration first.
+Deletion is refused while builds/deployment operations on that platform are queued/running. It
+never stops containers, removes volumes, prunes, or forces removal. Engine refusal (for example,
+multiple tags or dependent images) leaves catalog entries unchanged. Runtime removal happens before
+catalog persistence; a persistence failure explicitly reports that the runtime image was deleted but
+catalog cleanup failed. An already-missing runtime image can have its stale imported registration
+cleaned up using the same command. Build history is retained.
+
+Image commands require the `image-management` backend capability: stop an old backend and start
+the updated executable before use. Deletion is synchronous, does not open the dashboard, and
+supports `--json`/`--timeout` but not `--no-wait`.
 
 `setup` only repairs user MCP registration (JSONC-preserving, with backups); provision credentials
 and install binaries using the installation steps above first. It does not modify PATH or host policy.

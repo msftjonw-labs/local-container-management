@@ -3,7 +3,7 @@ import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
-import { adoptDeployment, buildProject, createDeployment, deployment, identifier, inspectProject, operation, platform, projectBuild, target, updateDeployment } from "../management/models.ts";
+import { adoptDeployment, buildProject, createDeployment, deleteImage, deployment, identifier, inspectProject, operation, platform, projectBuild, target, updateDeployment } from "../management/models.ts";
 import { lcmVersion } from "../management/capabilities.ts";
 import { LcmClient, LcmClientError } from "../mcp/client.ts";
 import type { JobKind } from "../mcp/client.ts";
@@ -23,7 +23,8 @@ Usage: lcm <resource> <action> [name/path] [options]
   project inspect [path]       Plan a trusted project (default: current directory)
   project build [path]         Build/import images (--id, --target)
   project launch [path]        Build/import then create deployment (--id, --target)
-  image list                   Approved images; --platform includes runtime cache
+  image list                   Linux and Windows images; optional --platform linux|windows
+  image delete <tag/digest>    Unregister and remove image; --platform linux|windows
   deployment list|show <id>
   deployment create <id>       --image <approved-id> --target linux|windows|both
   deployment update <id>       --image <approved-id> and/or --linux-host-port <port>
@@ -49,11 +50,14 @@ Project options: --linux-builder, --windows-builder, --linux-dockerfile,
   --windows-dockerfile, --linux-dockerfile-mode auto|existing|generated,
   --windows-dockerfile-mode auto|existing|generated, --linux-port, --windows-port
 Setup: --register both|vscode|copilot (default both); run installer first.
+Image options: --no-trunc shows full tag/digest values (human output defaults to 48 characters).
+JSON always retains full values. Deletion requires a full reference, never a truncated display value.
 
 Mutations require explicit targets. Container IDs/names match exactly, not by prefix.
 Adoption registers an existing container without replacing or stopping it.
 Container restart uses LCM recreation semantics; writable-layer changes may be lost.
 Stop/delete never remove volumes.
+Image deletion unregisters the selected platform and removes its unused runtime image without force.
 Backend restart reconnects open dashboards; stop requests that their tabs close
 (a stopped page remains if blocked by the browser). Containers are unchanged;
 accepted backend work is drained. Ctrl+C only stops CLI waiting.
@@ -63,7 +67,7 @@ Exit codes: 0 success/accepted, 1 failure, 2 invalid input/configuration,
 
 const optionTypes = {
   json: { type: "boolean" }, "non-interactive": { type: "boolean" },
-  help: { type: "boolean", short: "h" }, version: { type: "boolean" },
+  help: { type: "boolean", short: "h" }, version: { type: "boolean" }, "no-trunc": { type: "boolean" },
   settings: { type: "string" }, dashboard: { type: "string" }, "no-wait": { type: "boolean" },
   timeout: { type: "string" }, target: { type: "string" }, platform: { type: "string" },
   id: { type: "string" }, image: { type: "string" }, kind: { type: "string" },
@@ -89,6 +93,17 @@ const runtimeInventory = z.object({
       id: z.string().min(1), name: z.string().min(1), platform, image: z.string(),
       running: z.boolean(), state: z.string(), health: z.string().nullable(),
       managed: z.boolean(), deploymentId: identifier.optional(), url: z.string().url().optional()
+    }))
+  }))
+});
+const imageInventory = z.object({
+  runtimes: z.array(z.object({
+    platform, available: z.boolean(),
+    error: z.object({ code: z.string(), message: z.string() }).optional(),
+    images: z.array(z.object({
+      id: z.string(), name: z.string(), tagDigest: z.string(), references: z.array(z.string()),
+      status: z.enum(["available", "registered", "in-use", "missing", "unavailable"]),
+      target: platform, details: z.string()
     }))
   }))
 });
@@ -166,7 +181,8 @@ export async function executeCli(
     } else if (resource === "frontend" && action === "launch") operands = 0;
     else if (resource === "backend" && ["start", "restart", "stop", "status"].includes(action ?? "")) operands = 0;
     else if (resource === "dashboard" && action === "open") operands = 0;
-    else if (resource === "image" && action === "list") { allowed = ["platform"]; operands = 0; }
+    else if (resource === "image" && action === "list") { allowed = ["platform", "no-trunc"]; operands = 0; }
+    else if (resource === "image" && action === "delete") allowed = ["platform", "no-trunc"];
     else if (resource === "container" && action === "list") { allowed = ["id", "target"]; operands = 0; }
     else if (resource === "container" && action === "logs") allowed = ["platform", "tail"];
     else if (resource === "container" && action === "inspect") allowed = ["platform"];
@@ -189,7 +205,7 @@ export async function executeCli(
   param($wordToComplete, $commandAst, $cursorPosition)
   $words = @('frontend','backend','doctor','setup','project','image','deployment','container','job','dashboard','completion',
     'start','stop','restart','status','inspect','build','launch','list','show','wait','create','update','delete','logs','open','adopt',
-    '--json','--non-interactive','--settings','--dashboard','--no-wait','--timeout','--target','--platform','--image','--id','--kind')
+    '--json','--non-interactive','--settings','--dashboard','--no-wait','--no-trunc','--timeout','--target','--platform','--image','--id','--kind')
   $words | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
     [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
   }
@@ -223,6 +239,9 @@ export async function executeCli(
       if (Object.values(options).some((value) => value !== undefined)) buildInput[name] = options;
     }
     let input: unknown;
+    if (resource === "image" && action === "delete") {
+      input = deleteImage.parse({ image: operand, platform: os });
+    }
     if (resource === "project") {
       if (action !== "inspect" && !selected) throw new UsageError("Builds and launches require --target linux|windows|both.");
       input = action === "inspect" ? inspectProject.parse(buildInput)
@@ -336,9 +355,13 @@ export async function executeCli(
     }
     await start();
     if (resource === "doctor") return finish(await request(`/v1/build-environment?target=${selected ?? "both"}`));
-    if (resource === "image") return finish({
-      approved: await request("/v1/profiles"), ...(os ? { runtime: await request(`/v1/images?platform=${os}`) } : {})
-    });
+    if (resource === "image") {
+      const backend = backendInfo.parse(await request("/v1/backend"));
+      if (!backend.features.includes("image-management")) throw new LcmClientError("backend_upgrade_required",
+        "This backend does not support the simplified image commands. Stop the old backend and start the updated executable.");
+      return finish(action === "delete" ? await request("/v1/images", "DELETE", input)
+        : imageInventory.parse(await request(`/v1/image-inventory?target=${os ?? "both"}`)));
+    }
     const waitForJob = async (kind: JobKind, job: unknown) => {
       const initial = kind === "deployment" ? operation.parse(job) : projectBuild.parse(job);
       return values["no-wait"] ? initial : client.wait(kind, initial, signal);
@@ -425,12 +448,14 @@ export async function executeCli(
   }
 }
 
-export function formatCli(result: CliResult): string {
+export function formatCli(result: CliResult, options: { noTrunc?: boolean } = {}): string {
   if (result.error) {
     const job = result.error.job;
     return `${result.error.code}: ${result.error.message}${isRecord(job) ? `\nJob ID: ${job.id}` : ""}`;
   }
   const data = result.data;
+  const imageReference = (value: unknown) => typeof value === "string" && !options.noTrunc && value.length > 48
+    ? `${value.slice(0, 45)}...` : value;
   if (isRecord(data) && typeof data.help === "string") return data.help;
   if (isRecord(data) && typeof data.script === "string") return data.script;
   if (isRecord(data) && typeof data.version === "string" && result.command === "lcm") return data.version;
@@ -439,6 +464,26 @@ export function formatCli(result: CliResult): string {
       .map((entry) => `[${entry.timestamp ?? ""} ${entry.level ?? ""}] ${entry.message ?? ""}`).join("\n") : "";
     return [management, data.text, data.containerError ? `Container logs unavailable: ${JSON.stringify(data.containerError)}` : ""]
       .filter(Boolean).join("\n");
+  }
+  if (result.command === "image list" && isRecord(data) && Array.isArray(data.runtimes)) {
+    const runtimes = data.runtimes.filter(isRecord);
+    const images = runtimes.flatMap((runtime) => Array.isArray(runtime.images) ? runtime.images.filter(isRecord) : [])
+      .map((image) => ({
+        name: image.name, tagDigest: image.tagDigest, status: image.status, target: image.target,
+        displayName: typeof image.name === "string"
+          ? image.name.replace(/^(?:(?:docker\.io|index\.docker\.io|registry-1\.docker\.io)\/)?local-container-management\//, "")
+          : image.name
+      }));
+    const rows = images.map((image) => ({
+      name: images.some((other) => other.target === image.target && other.name !== image.name && other.displayName === image.displayName)
+        ? image.name : image.displayName,
+      "tag/digest": imageReference(image.tagDigest), status: image.status, target: image.target
+    }));
+    return [table(rows, ["name", "tag/digest", "status", "target"]),
+      ...runtimes.filter((runtime) => !runtime.available).map((runtime) => `${runtime.platform}: unavailable ${JSON.stringify(runtime.error)}`)].join("\n");
+  }
+  if (result.command === "image delete" && isRecord(data)) {
+    return JSON.stringify({ ...data, image: imageReference(data.image), imageId: imageReference(data.imageId) }, null, 2);
   }
   if (isRecord(data) && Array.isArray(data.runtimes)) {
     return data.runtimes.filter(isRecord).map((runtime) => {

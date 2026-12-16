@@ -21,6 +21,84 @@ test("configuration supports an empty profile catalog", () => {
   assert.deepEqual(configuration.parse({}).profiles, {});
 });
 
+test("image deletion resolves exact aliases and targets only immutable IDs without force on each runtime", async () => {
+  const id = `sha256:${"b".repeat(64)}`;
+  for (const platform of ["linux", "windows"] as const) {
+    const commands: Command[] = [];
+    const settings = configuration.parse({ windowsDockerContext: "owned", wslcSession: "selected" });
+    const runtime = new CliRuntime(settings, async (command) => {
+      commands.push(command);
+      const args = command.args.slice(2);
+      return { stdout: args[0] === "info" ? '{"OSType":"windows","Architecture":"amd64"}'
+        : args[0] === "image" && args[1] === "inspect"
+          ? JSON.stringify([{ Id: id, RepoTags: ["docker.io/library/app:local", "alias:local"], RepoDigests: ["app@sha256:digest"] }])
+          : "", stderr: "" };
+    });
+    assert.deepEqual(await runtime.imageIdentity(platform, "app:local"), {
+      id, references: ["docker.io/library/app:local", "alias:local", "app@sha256:digest"]
+    });
+    await assert.rejects(runtime.imageIdentity(platform, "app"), { code: "image_changed" });
+    await runtime.removeImage(platform, id);
+    assert.deepEqual(commands.at(-1), {
+      executable: platform === "linux" ? "wslc" : "docker",
+      args: [platform === "linux" ? "--session" : "--context", platform === "linux" ? "selected" : "owned", "image", "rm", id],
+      env: undefined
+    });
+    assert.ok(commands.every((command) => !command.args.includes("--force")));
+  }
+});
+
+test("detailed image inventory retains full tags/digests, deduplicates images and includes untagged and in-use images", async () => {
+  const first = `sha256:${"a".repeat(64)}`;
+  const second = `sha256:${"b".repeat(64)}`;
+  const digest = `sha256:${"d".repeat(64)}`;
+  for (const array of [false, true]) {
+    const commands: Command[] = [];
+    const runtime = new CliRuntime(configuration.parse({}), async (command) => {
+      commands.push(command);
+      const args = command.args;
+      let output: unknown;
+      if (args[0] === "images") {
+        const rows = [{ ID: first }, { ID: first }, { ID: second }];
+        return { stdout: array ? JSON.stringify(rows) : rows.map((row) => JSON.stringify(row)).join("\n"), stderr: "" };
+      }
+      if (args[0] === "ps") output = [{ ID: "external", Names: "external" }];
+      else if (args[0] === "inspect") output = [{ Image: first }];
+      else output = [{ Id: args[2], RepoTags: args[2] === first ? ["app:test", "app:alias"] : null,
+        RepoDigests: args[2] === first ? [`app@${digest}`] : null }];
+      return { stdout: JSON.stringify(output), stderr: "" };
+    });
+    assert.deepEqual(await runtime.imageInventory("linux"), [
+      { id: first, references: ["app:test", "app:alias", `app@${digest}`], inUse: true },
+      { id: second, references: [], inUse: false }
+    ]);
+    assert.deepEqual(commands[0]?.args, ["images", "--no-trunc", "--format", "json"]);
+    assert.equal(commands.filter((command) => command.args[0] === "image").length, 2);
+  }
+});
+
+test("image deletion rejects running/stopped users, malformed metadata and native failures without other mutations", async () => {
+  const id = `sha256:${"a".repeat(64)}`;
+  for (const mode of ["running", "stopped", "malformed", "native-failure"]) {
+    const commands: Command[] = [];
+    const runtime = new CliRuntime(configuration.parse({}), async (command) => {
+      commands.push(command);
+      if (command.args[0] === "ps") return {
+        stdout: mode === "native-failure" ? "" : JSON.stringify([{ ID: "container", Names: "external" }]), stderr: ""
+      };
+      if (command.args[0] === "inspect") return {
+        stdout: JSON.stringify([{ Image: mode === "malformed" ? "bad" : id, State: { Running: mode === "running" } }]), stderr: ""
+      };
+      throw new ManagementError(502, "runtime_command_failed", "Deletion refused.");
+    });
+    await assert.rejects(runtime.removeImage("linux", id), {
+      code: mode === "malformed" ? "runtime_output_invalid" : mode === "native-failure" ? "runtime_command_failed" : "image_in_use"
+    });
+    assert.equal(commands.filter((command) => command.args[0] === "image").length, mode === "native-failure" ? 1 : 0);
+    assert.ok(commands.every((command) => !command.args.includes("stop") && !command.args.includes("--force")));
+  }
+});
+
 test("Linux operations use WSLc automatic persistent default session resolution after cold starts", async () => {
   const { runtime, commands } = fixture();
   await runtime.probe("linux");

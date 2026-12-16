@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { isIP } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
-import { instance as instanceSchema, ManagementError } from "./models.ts";
+import { instance as instanceSchema, ManagementError, runtimeImageId } from "./models.ts";
 import type { Configuration, Instance, Platform, RuntimeProfile } from "./models.ts";
 
 export interface Command {
@@ -83,10 +83,18 @@ export interface ContainerView {
   deploymentId?: string;
   url?: string;
 }
+export interface RuntimeImage {
+  id: string;
+  references: string[];
+  inUse: boolean;
+}
 export interface Runtime {
   readonly windowsDockerContext?: string;
   probe?(platform: Platform): Promise<void>;
   images(platform: Platform): Promise<string[]>;
+  imageInventory(platform: Platform): Promise<RuntimeImage[]>;
+  imageIdentity(platform: Platform, reference: string): Promise<{ id: string; references: string[] }>;
+  removeImage(platform: Platform, id: string): Promise<void>;
   adopt?(platform: Platform, containerId: string): Promise<Instance>;
   validate(platform: Platform, instance: Instance): Promise<string | void>;
   list(platform: Platform, managerId: string): Promise<ContainerView[]>;
@@ -103,6 +111,16 @@ const ownerLabel = "io.cross-platform.management";
 const deploymentLabel = "io.cross-platform.deployment";
 export function containerName(managerId: string, deploymentId: string, platform: Platform, instance?: Instance): string {
   return instance?.adopted?.name ?? `cpa-${managerId}-${deploymentId}-${platform}`;
+}
+
+export function imageReferenceKey(reference: string): string {
+  if (/^(?:sha256:)?[a-f0-9]{64}$/.test(reference)) return reference.startsWith("sha256:") ? reference : `sha256:${reference}`;
+  const parts = reference.split("/");
+  if (!reference.includes("@") && !parts.at(-1)!.includes(":")) parts[parts.length - 1] += ":latest";
+  if (parts.length === 1 || !(/[.:]/.test(parts[0]!) || parts[0] === "localhost")) parts.unshift("docker.io");
+  if (["index.docker.io", "registry-1.docker.io"].includes(parts[0]!)) parts[0] = "docker.io";
+  if (parts[0] === "docker.io" && parts.length === 2) parts.splice(1, 0, "library");
+  return parts.join("/");
 }
 
 export class CliRuntime implements Runtime {
@@ -168,6 +186,51 @@ export class CliRuntime implements Runtime {
 
   async load(platform: Platform, archive: string): Promise<void> {
     await this.command(platform, ["load", "--input", archive]);
+  }
+
+  async imageInventory(platform: Platform): Promise<RuntimeImage[]> {
+    const { stdout } = await this.command(platform, ["images", "--no-trunc", "--format", "json"]);
+    const schema = z.object({ ID: z.string().regex(/^(?:sha256:)?[a-f0-9]{64}$/) });
+    const text = stdout.replace(/^\uFEFF/, "").trim();
+    const rows = !text ? [] : text.startsWith("[") ? this.parse(text, z.array(schema))
+      : text.split(/\r?\n/).map((line) => this.parse(line, schema));
+    const users = await this.imageUsers(platform);
+    const result: RuntimeImage[] = [];
+    for (const id of new Set(rows.map((entry) => imageReferenceKey(entry.ID)))) {
+      result.push({ ...await this.imageIdentity(platform, id), inUse: users.includes(id) });
+    }
+    return result;
+  }
+
+  async imageIdentity(platform: Platform, reference: string): Promise<{ id: string; references: string[] }> {
+    const { stdout } = await this.command(platform, ["image", "inspect", reference]);
+    const [image] = this.parse(stdout, z.array(z.object({
+      Id: runtimeImageId, RepoTags: z.array(z.string()).nullish(), RepoDigests: z.array(z.string()).nullish()
+    })).length(1));
+    const references = [...(image!.RepoTags ?? []), ...(image!.RepoDigests ?? [])];
+    const key = imageReferenceKey(reference);
+    if (image!.Id !== key && !references.some((entry) => imageReferenceKey(entry) === key)) {
+      throw new ManagementError(409, "image_changed", "The image did not exactly match the selected reference. Use its full ID or exact tag/digest.");
+    }
+    return { id: image!.Id, references };
+  }
+
+  async removeImage(platform: Platform, id: string): Promise<void> {
+    runtimeImageId.parse(id);
+    if ((await this.imageUsers(platform)).includes(id)) {
+      throw new ManagementError(409, "image_in_use", "A running or stopped container uses this image. Remove that container before deleting the image.");
+    }
+    await this.command(platform, ["image", "rm", id]);
+  }
+
+  private async imageUsers(platform: Platform): Promise<string[]> {
+    const users: string[] = [];
+    for (const container of await this.names(platform)) {
+      const { stdout } = await this.command(platform, ["inspect", "--type", "container", container.ID]);
+      const [details] = this.parse(stdout, z.array(z.object({ Image: runtimeImageId })).length(1));
+      users.push(details!.Image);
+    }
+    return users;
   }
 
   async validate(platform: Platform, instance: Instance): Promise<string | void> {

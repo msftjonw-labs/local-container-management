@@ -16,7 +16,7 @@ const job: Operation = {
   id: jobId, deploymentId: "demo", action: "create", target: "linux", status: "queued",
   createdAt: "2026-12-15T00:00:00.000Z", results: [{ platform: "linux", status: "pending" }]
 };
-const backend = { instanceId: "instance-one", version: "1.5.0", buildApiVersion: 1, features: ["cli-dashboard-policy", "container-identity-actions"] };
+const backend = { instanceId: "instance-one", version: "1.5.0", buildApiVersion: 1, features: ["cli-dashboard-policy", "container-identity-actions", "image-management"] };
 const container = {
   id: "a".repeat(64), name: "existing-app", platform: "linux", image: "app:local",
   running: true, state: "running", health: null, managed: true, deploymentId: "demo"
@@ -81,7 +81,21 @@ test("CLI rejects ambiguous/invalid inputs before credentials, startup or API ca
     ["container", "adopt", "existing-app", "--platform", "linux"],
     ["container", "adopt", "existing-app", "--platform", "linux", "--id", "INVALID"],
     ["container", "adopt", "existing-app", "--platform", "linux", "--id", "demo", "--no-wait"],
-    ["container", "inspect", "existing-app", "--platform", "linux", "--id", "ignored"]
+    ["container", "inspect", "existing-app", "--platform", "linux", "--id", "ignored"],
+    ["image", "delete", "demo"], ["image", "delete", "demo", "--scope", "runtime"],
+    ["image", "delete", "app:local"],
+    ["image", "delete", "app:local", "--platform", "both"],
+    ["image", "delete", "abc123", "--platform", "linux"],
+    ["image", "delete", "app:local", "--platform", "linux", "--force"],
+    ["image", "delete", "app:local", "--platform", "linux", "--no-wait"],
+    ["image", "delete", "demo", "--scope", "catalog", "--platform", "linux"],
+    ["image", "delete", "demo", "--scope", "unknown"],
+    ["image", "delete", "demo", "--scope", "catalog", "--force"],
+    ["image", "delete", "app:local", "--scope", "runtime", "--platform", "both"],
+    ["image", "delete", "abc123", "--scope", "runtime", "--platform", "linux"],
+    ["image", "delete", "sha256:abc123", "--scope", "runtime", "--platform", "linux"],
+    ["image", "delete", "localhost:5000/app", "--scope", "runtime", "--platform", "linux"],
+    ["image", "delete", "app:local", "--scope", "runtime", "--platform", "linux", "--no-wait"]
   ]) {
     const result = await f.run(args);
     assert.equal(result.exitCode, 2, args.join(" "));
@@ -106,8 +120,131 @@ test("CLI maps read commands to shared APIs with selected filters and logs", asy
     assert.equal(f.requests.at(-1)?.path, path);
     assert.equal(f.requests.at(-1)?.init.method, "GET");
   }
-  await f.run(["image", "list", "--platform", "linux"]);
-  assert.deepEqual(f.requests.slice(-2).map((entry) => entry.path), ["/v1/profiles", "/v1/images?platform=linux"]);
+});
+
+test("image list defaults to both platforms, filters correctly and prints full references and requested columns", async () => {
+  const digest = `sha256:${"d".repeat(64)}`;
+  for (const os of [undefined, "linux", "windows"]) {
+    const platforms = os ? [os] : ["linux", "windows"];
+    const data = { runtimes: platforms.map((platform) => ({
+      platform, available: true, images: [{
+        id: digest, name: "app", tagDigest: `app:test, app@${digest}`, references: ["app:test", `app@${digest}`],
+        status: "registered", target: platform, details: "imported: test-app"
+      }]
+    })) };
+    const f = fixture((path) => Response.json(path === "/v1/backend" ? backend : data));
+    const outcome = await f.run(["image", "list", ...(os ? ["--platform", os] : []), "--no-trunc", "--json"]);
+    assert.equal(outcome.exitCode, 0);
+    assert.deepEqual(outcome.result.data, data);
+    assert.equal(f.requests.at(-1)?.path, `/v1/image-inventory?target=${os ?? "both"}`);
+    const text = formatCli(outcome.result, { noTrunc: true });
+    assert.match(text, /NAME\s+TAG\/DIGEST\s+STATUS\s+TARGET/);
+    assert.doesNotMatch(text, /DETAILS|imported: test-app/);
+    assert.ok(text.includes(digest), "Digest must not be truncated.");
+    assert.ok(text.includes("registered"));
+  }
+  const f = fixture((path) => Response.json(path === "/v1/backend" ? backend : {
+    runtimes: [{ platform: "linux", available: false, images: [], error: { code: "runtime_unavailable", message: "Unavailable" } }]
+  }));
+  const failed = await f.run(["image", "list", "--platform", "linux"]);
+  assert.equal(failed.exitCode, 1);
+  assert.match(formatCli(failed.result), /linux: unavailable/);
+});
+
+test("image names hide the generated namespace only for unambiguous human display and keep exact targeting references", async () => {
+  const names = [
+    ["local-container-management/app-linux", "linux"],
+    ["docker.io/local-container-management/app-windows", "windows"],
+    ["local-container-management/collision", "linux"],
+    ["collision", "linux"],
+    ["private.example/local-container-management/app", "linux"],
+    ["other/local-container-management-example", "linux"]
+  ] as const;
+  const data = { runtimes: ["linux", "windows"].map((os) => ({
+    platform: os, available: true, images: names.filter(([, platform]) => platform === os).map(([name]) => ({
+      id: `sha256:${"a".repeat(64)}`, name, tagDigest: `${name}:local`, references: [`${name}:local`],
+      status: "available", target: os, details: "Hidden metadata"
+    }))
+  })) };
+  const f = fixture((path) => Response.json(path === "/v1/backend" ? backend : data));
+  const outcome = await f.run(["image", "list", "--json"]);
+  assert.deepEqual(outcome.result.data, data, "JSON metadata and canonical names must not change.");
+  const text = formatCli(outcome.result, { noTrunc: true });
+  assert.match(text, /^app-linux\s+local-container-management\/app-linux:local/m);
+  assert.match(text, /^app-windows\s+docker.io\/local-container-management\/app-windows:local/m);
+  assert.match(text, /^local-container-management\/collision\s+local-container-management\/collision:local/m);
+  assert.match(text, /^collision\s+collision:local/m);
+  assert.match(text, /^private.example\/local-container-management\/app\s/m);
+  assert.match(text, /^other\/local-container-management-example\s/m);
+  assert.doesNotMatch(text, /DETAILS|Hidden metadata/);
+});
+
+test("image output truncates only human reference fields at 48 characters and no-trunc restores full values", async () => {
+  for (const reference of ["x".repeat(48), "y".repeat(49), `app@sha256:${"d".repeat(64)}`]) {
+    const data = { runtimes: [{ platform: "linux", available: true, images: [{
+      id: `sha256:${"a".repeat(64)}`, name: "app", tagDigest: reference, references: [reference],
+      status: "available", target: "linux", details: ""
+    }] }] };
+    const f = fixture((path) => Response.json(path === "/v1/backend" ? backend : data));
+    for (const args of [[], ["--no-trunc"]]) {
+      const outcome = await f.run(["image", "list", "--platform", "linux", ...args, "--json"]);
+      assert.equal(outcome.exitCode, 0);
+      assert.deepEqual(outcome.result.data, data, "JSON must remain lossless regardless of the display option.");
+      const text = formatCli(outcome.result, { noTrunc: args.length > 0 });
+      if (reference.length > 48 && !args.length) {
+        assert.ok(text.includes(`${reference.slice(0, 45)}...`));
+        assert.ok(!text.includes(reference));
+      } else assert.ok(text.includes(reference));
+    }
+  }
+  const reference = `app@sha256:${"d".repeat(64)}`;
+  const f = fixture((path, init) => Response.json(path === "/v1/backend" ? backend
+    : { ...JSON.parse(String(init.body)), imageId: `sha256:${"a".repeat(64)}`, removed: true }));
+  const result = await f.run(["image", "delete", reference, "--platform", "linux", "--no-trunc"]);
+  assert.equal(result.exitCode, 0);
+  assert.equal(JSON.parse(String(f.requests.at(-1)?.init.body)).image, reference);
+  assert.ok(!formatCli(result.result).includes(reference));
+  assert.ok(formatCli(result.result, { noTrunc: true }).includes(reference));
+  assert.ok(JSON.stringify(result.result).includes(reference));
+  const invalid = await f.run(["container", "list", "--no-trunc"]);
+  assert.equal(invalid.exitCode, 2, "The image-specific option must not affect other commands.");
+});
+
+test("image deletion sends a single combined platform-specific mutation without scope flags", async () => {
+  const f = fixture((path) => Response.json(path === "/v1/backend"
+    ? backend
+    : { removed: true }));
+  for (const [image, os] of [
+    ["localhost:5000/app:test", "linux"],
+    ["local-container-management/app-linux:local", "linux"],
+    [`sha256:${"a".repeat(64)}`, "windows"],
+    [`app@sha256:${"b".repeat(64)}`, "linux"]
+  ] as const) {
+    const outcome = await f.run(["image", "delete", image, "--platform", os, "--json"]);
+    assert.equal(outcome.exitCode, 0);
+    assert.equal(outcome.result.command, "image delete");
+    const request = f.requests.at(-1)!;
+    assert.equal(request.path, "/v1/images");
+    assert.equal(request.init.method, "DELETE");
+    assert.deepEqual(JSON.parse(String(request.init.body)), { image, platform: os });
+  }
+});
+
+test("image deletion fails closed on old backends and does not retry failed or ambiguous mutations", async () => {
+  const old = fixture(() => Response.json({ ...backend, features: ["image-deletion"] }));
+  assert.equal((await old.run(["image", "delete", "app:local", "--platform", "linux"])).result.error?.code, "backend_upgrade_required");
+  assert.equal(old.requests.length, 1);
+  for (const ambiguous of [false, true]) {
+    const f = fixture((path) => {
+      if (path === "/v1/backend") return Response.json(backend);
+      if (ambiguous) throw new TypeError("fetch failed");
+      return Response.json({ code: "image_in_use", title: "Image is referenced." }, { status: 409 });
+    });
+    const outcome = await f.run(["image", "delete", "app:local", "--platform", "linux"]);
+    assert.equal(outcome.exitCode, 1);
+    if (!ambiguous) assert.equal(outcome.result.error?.code, "image_in_use");
+    assert.equal(f.requests.filter((entry) => entry.init.method === "DELETE").length, 1);
+  }
 });
 
 test("CLI setup repairs only selected registrations and never starts the backend", async (t) => {

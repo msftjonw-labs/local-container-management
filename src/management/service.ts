@@ -1,14 +1,33 @@
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:net";
 import { ManagementError, platforms, publicError } from "./models.ts";
-import type { Action, AdoptDeployment, BuildProject, Configuration, CreateDeployment, Deployment, ImportedImage, InspectProject, Instance, Operation, Platform, ProjectBuild, Target, UpdateDeployment } from "./models.ts";
-import { containerName } from "./runtime.ts";
-import type { ContainerView, Runtime } from "./runtime.ts";
+import type { Action, AdoptDeployment, BuildProject, Configuration, CreateDeployment, DeleteImage, Deployment, ImportedImage, InspectProject, Instance, Operation, Platform, ProjectBuild, Target, UpdateDeployment } from "./models.ts";
+import { containerName, imageReferenceKey } from "./runtime.ts";
+import type { ContainerView, Runtime, RuntimeImage } from "./runtime.ts";
 import { ManagementStore } from "./store.ts";
 import { ManagementEvents } from "./events.ts";
 import { inspectLocalProject } from "./projects.ts";
 import type { BuilderEnvironment, ProjectBuilder } from "./projects.ts";
 import { buildApiVersion, buildFeatures, lcmVersion } from "./capabilities.ts";
+
+function imageMatchesReference(image: Pick<RuntimeImage, "id" | "references">, reference: string): boolean {
+  const key = imageReferenceKey(reference);
+  return image.id === key || image.references.some((entry) =>
+    imageReferenceKey(entry) === key || entry.split("@")[1] === key);
+}
+
+function imageMatchesSettings(image: Pick<RuntimeImage, "id" | "references">, settings: { image: string; resolvedImage?: string }): boolean {
+  return settings.resolvedImage ? image.id === settings.resolvedImage : imageMatchesReference(image, settings.image);
+}
+
+function imageRow(image: Pick<RuntimeImage, "id" | "references">, target: Platform, status: string, details: string) {
+  const reference = image.references[0];
+  const separator = reference?.includes("@") ? reference.indexOf("@") : reference?.lastIndexOf(":");
+  return {
+    id: image.id, name: reference ? reference.slice(0, separator !== undefined && separator > reference.lastIndexOf("/") ? separator : reference.length) : "<untagged>",
+    tagDigest: image.references.join(", ") || image.id, references: image.references, status, target, details
+  };
+}
 
 async function availableLinuxPort(reserved: ReadonlySet<number>): Promise<number> {
   for (let attempt = 0; attempt < 16; attempt++) {
@@ -74,6 +93,100 @@ export class ManagementService {
 
   images(platform: Platform): Promise<string[]> {
     return this.runtime.images(platform);
+  }
+
+  async imageInventory(target: Target) {
+    const state = await this.store.read();
+    return { runtimes: await Promise.all(platforms(target).map(async (os) => {
+      const registrations = [
+        ...Object.entries(this.config.profiles).flatMap(([id, entry]) => entry[os]
+          ? [{ id, settings: entry[os], description: entry.description, kind: "configured" }] : []),
+        ...Object.entries(state.catalog).flatMap(([id, entry]) => entry[os]
+          ? [{ id, settings: entry[os], description: entry.description, kind: "imported" }] : [])
+      ];
+      const registeredRow = (entry: typeof registrations[number], status: string) => imageRow({
+        id: ("resolvedImage" in entry.settings ? entry.settings.resolvedImage : undefined) ?? "",
+        references: [entry.settings.image]
+      }, os, status, `${entry.kind}: ${entry.id}${entry.description ? `; ${entry.description}` : ""}`);
+      try {
+        const images = await this.runtime.imageInventory(os);
+        const rows = images.map((image) => {
+          const registered = registrations.filter((entry) => imageMatchesSettings(image, entry.settings));
+          const deployed = state.deployments.filter((entry) => {
+            const instance = entry.instances[os];
+            return instance?.custom ? imageMatchesSettings(image, instance.custom)
+              : instance?.profile !== undefined && registered.some((entry) => entry.id === instance.profile);
+          });
+          const details = [
+            ...registered.map((entry) => `${entry.kind}: ${entry.id}${entry.description ? `; ${entry.description}` : ""}`),
+            ...deployed.map((entry) => `deployment: ${entry.id}`),
+            ...(image.inUse ? ["Used by running/stopped containers"] : [])
+          ].join("; ") || "Runtime image; not registered with LCM";
+          return imageRow(image, os, image.inUse || deployed.length ? "in-use" : registered.length ? "registered" : "available", details);
+        });
+        for (const entry of registrations.filter((entry) => !images.some((image) => imageMatchesSettings(image, entry.settings)))) {
+          rows.push(registeredRow(entry, "missing"));
+        }
+        return { platform: os, available: true, images: rows };
+      } catch (error) {
+        const failure = publicError(error);
+        console.error(`Management image inventory ${os} failed (${failure.code}).`);
+        return { platform: os, available: false, images: registrations.map((entry) => registeredRow(entry, "unavailable")), error: failure };
+      }
+    })) };
+  }
+
+  async deleteImage(input: DeleteImage) {
+    let runtimeRemoved = false;
+    try {
+      return await this.store.change(async (state) => {
+      if (!this.accepting) throw new ManagementError(503, "service_unavailable", "The management service is stopping or requires recovery.");
+      const os = input.platform;
+      if ([...state.builds, ...state.operations].some((entry) =>
+        platforms(entry.target).includes(os) && ["queued", "running"].includes(entry.status))) {
+        throw new ManagementError(409, "image_busy", "Builds or deployment operations are queued/running on this platform. Wait for them to finish.");
+      }
+      const images = await this.runtime.imageInventory(os);
+      const matches = images.filter((image) => imageMatchesReference(image, input.image));
+      if (matches.length > 1) throw new ManagementError(409, "image_ambiguous", "This digest matches multiple images. Use an unambiguous full image ID or repository reference.");
+      const missing = Object.entries(state.catalog).flatMap(([id, entry]) => {
+        const settings = entry[os];
+        return settings && imageMatchesReference({ id: settings.resolvedImage, references: [settings.image] }, input.image)
+          ? [{ id: settings.resolvedImage, references: [settings.image] }] : [];
+      });
+      if (!matches.length && new Set(missing.map((entry) => entry.id)).size > 1) {
+        throw new ManagementError(409, "image_ambiguous", "Multiple missing catalog images match. Use the full image ID.");
+      }
+      const identity = matches[0] ?? missing[0];
+      if (!identity) throw new ManagementError(404, "image_not_found", "No image exactly matches this tag/digest on the selected platform.");
+      const catalogIds = Object.entries(state.catalog).filter(([, entry]) => entry[os] && imageMatchesSettings(identity, entry[os]))
+        .map(([id]) => id);
+      if (Object.values(this.config.profiles).some((entry) => entry[os] && imageMatchesSettings(identity, entry[os])) ||
+          state.deployments.some((entry) => {
+            const instance = entry.instances[os];
+            const profile = instance?.profile ? this.config.profiles[instance.profile]?.[os] : undefined;
+            return (instance?.custom && imageMatchesSettings(identity, instance.custom)) ||
+              (instance?.catalogId && catalogIds.includes(instance.catalogId)) || (profile && imageMatchesSettings(identity, profile));
+          })) {
+        throw new ManagementError(409, "image_in_use", "A configured profile or deployment references this image. Remove those references first; configured profiles are not edited automatically.");
+      }
+      if (matches.length) {
+        await this.runtime.removeImage(os, identity.id);
+        runtimeRemoved = true;
+      }
+      for (const id of catalogIds) {
+        delete state.catalog[id]![os];
+        if (!state.catalog[id]!.linux && !state.catalog[id]!.windows) delete state.catalog[id];
+      }
+      return { image: input.image, platform: os, imageId: identity.id, removed: true, runtimeRemoved, unregistered: catalogIds };
+      });
+    } catch (error) {
+      if (!runtimeRemoved) throw error;
+      this.accepting = false;
+      this.failed = true;
+      this.onFatal(error);
+      throw new ManagementError(500, "image_catalog_update_failed", "The runtime image was deleted, but catalog persistence failed. Restart LCM and inspect image inventory before retrying cleanup.");
+    }
   }
 
   async deployments(): Promise<Deployment[]> {

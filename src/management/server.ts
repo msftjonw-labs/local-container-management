@@ -2,7 +2,7 @@ import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
-import { adoptDeployment, buildProject, createDeployment, identifier, inspectProject, ManagementError, platform, publicError, target, targetRequest, updateDeployment } from "./models.ts";
+import { adoptDeployment, buildProject, createDeployment, deleteImage, identifier, inspectProject, ManagementError, platform, publicError, target, targetRequest, updateDeployment } from "./models.ts";
 import type { Operation } from "./models.ts";
 import type { ManagementService } from "./service.ts";
 import { dashboardAsset } from "./assets.ts";
@@ -214,6 +214,12 @@ export function createManagementApi(
     } else if (method === "GET" && path === "/v1/images") {
       const input = z.strictObject({ platform }).parse(query);
       json(response, 200, { images: await service.images(input.platform) });
+    } else if (method === "GET" && path === "/v1/image-inventory") {
+      const input = z.strictObject({ target: target.default("both") }).parse(query);
+      json(response, 200, await service.imageInventory(input.target));
+    } else if (method === "DELETE" && path === "/v1/images") {
+      z.strictObject({}).parse(query);
+      json(response, 200, await service.deleteImage(deleteImage.parse(await body(request))));
     } else if (method === "GET" && path === "/v1/profiles") {
       z.strictObject({}).parse(query);
       json(response, 200, await service.profiles());
