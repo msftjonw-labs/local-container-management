@@ -16,6 +16,11 @@ Windows machine.
 
 ## 3. How to install LCM on your local Windows machine
 
+For a detailed clone-to-install walkthrough, including a copy-and-paste VS Code
+Chat prompt, runtime prerequisites, protected credentials, per-user CLI/MCP setup,
+PATH configuration, verification, and upgrades, see
+[Install LCM on Windows with VS Code](docs/windows-vscode-setup.md).
+
 1. Use a supported Windows machine and install Node.js 24. From the repository folder, install
    dependencies:
 
