@@ -22,6 +22,11 @@ let operations = [];
 let runtimes = [];
 let editing;
 let submitting = false;
+let testRuns = [];
+let testReview;
+let selectedTestRun;
+let testSignature = "";
+let testRefreshId = 0;
 let deploymentSignature = "";
 const logViews = new Map();
 const selections = new Map();
@@ -76,6 +81,17 @@ function disconnect() {
   $("restart-backend").hidden = true;
   $("stop-backend").hidden = true;
   $("show-history").hidden = true;
+  $("show-tests").hidden = true;
+  $("test-center").hidden = true;
+  $("home").hidden = false;
+  $("test-review-dialog").close();
+  testRuns = [];
+  testReview = undefined;
+  selectedTestRun = undefined;
+  testSignature = "";
+  $("test-runs").replaceChildren();
+  $("test-detail").hidden = true;
+  for (const id of ["test-detail-content", "test-review-content", "test-environment-results"]) $(id).replaceChildren();
   $("connection").textContent = "Disconnected";
   $("editor").close();
   $("operation-history").close();
@@ -210,7 +226,7 @@ async function sendHeartbeat() {
 }
 
 function badge(status) {
-  return node("span", status, `badge ${["succeeded", "running", "failed", "partial", "interrupted"].includes(status) ? status : ""}`);
+  return node("span", status, `badge ${["succeeded", "running", "failed", "partial", "interrupted", "passed", "blocked", "cancelled", "skipped"].includes(status) ? status : ""}`);
 }
 
 function appLink(value) {
@@ -435,6 +451,7 @@ async function refresh() {
       configureCreate();
     }
     render();
+    if (!$("test-center").hidden) await refreshTests();
     $("updated").textContent = `Last refreshed ${new Date().toLocaleTimeString()}. Inventory is live; deployment specifications are desired state.`;
   })();
   refreshTask = task;
@@ -558,6 +575,7 @@ async function connect(launchToken) {
     $("restart-backend").hidden = false;
     $("stop-backend").hidden = false;
     $("show-history").hidden = false;
+    $("show-tests").hidden = false;
     $("create-fields").disabled = false;
     $("connection").textContent = "Connected / localhost";
     message("Connected. Runtime access failures appear in the overview.");
@@ -574,6 +592,206 @@ async function connect(launchToken) {
     button.disabled = false;
   }
 }
+
+function testAction(button, work) {
+  button.addEventListener("click", () => { void testRequest(button, work); });
+}
+
+async function testRequest(button, work) {
+  const current = session;
+  button.disabled = true;
+  try { await work(); }
+  catch (error) {
+    if (current === session && error.name !== "AbortError") message(`Test Center: ${error.message}`, true);
+  } finally { button.disabled = false; }
+}
+
+function configureTests() {
+  const kind = $("test-source-kind").value;
+  const target = $("test-target").value;
+  const select = $("test-source");
+  const previous = select.value;
+  const choices = kind === "deployment" ? deployments.filter((entry) => selectedPlatforms(target).every((os) => entry.instances[os]))
+    : kind === "image" ? profiles.filter((entry) => selectedPlatforms(target).every((os) => entry.platforms.includes(os))) : [];
+  select.replaceChildren(...choices.map((entry) => new Option(entry.id, entry.id)));
+  if ([...select.options].some((option) => option.value === previous)) select.value = previous;
+  $("test-mode-note").textContent = kind === "deployment"
+    ? "Read-only checks on the selected existing containers. No start, stop, recreation, or cleanup."
+    : kind === "project" ? "Build/import this project with the existing LCM project workflow (MCP or CLI), then select its registered image here. Direct project builds and advanced lifecycle suites are not included in this release."
+      : "Create disposable containers using immutable image IDs and temporary Linux ports, then automatically remove only those containers. Existing deployments are untouched.";
+  $("test-review").disabled = !choices.length;
+  $("test-environment-refs").disabled = kind !== "image";
+  if (!choices.length && kind !== "project") $("test-mode-note").textContent += " No application supports every selected platform.";
+}
+
+async function checkTestEnvironment() {
+  const current = session;
+  const result = await api(`/v1/tests/environment?target=${$("test-target").value}`);
+  if (current !== session) return;
+  $("test-environment-results").replaceChildren(...result.platforms.map((entry) => {
+    const card = node("article");
+    card.append(node("h3", entry.platform), badge(entry.available ? "available" : "blocked"),
+      node("p", entry.available ? `Configured runtime reachable (${entry.selection}).` : entry.error?.message, "muted"));
+    return card;
+  }));
+}
+
+async function refreshTests() {
+  const current = session;
+  const request = ++testRefreshId;
+  const runs = await api("/v1/tests/runs");
+  if (current !== session || request !== testRefreshId) return;
+  testRuns = runs;
+  configureTests();
+  const signature = JSON.stringify(runs);
+  if (testSignature !== signature) {
+    testSignature = signature;
+    renderTestRuns();
+  }
+}
+
+function renderTestRuns() {
+  $("test-runs").replaceChildren(...testRuns.map((run) => {
+    const card = node("article", undefined, "operation");
+    const heading = node("div", undefined, "heading");
+    const open = node("button", "View results", "secondary");
+    open.addEventListener("click", () => { selectedTestRun = run.id; renderTestDetail(); $("test-detail-title").focus(); });
+    heading.append(node("h3", `${run.definition.name} / ${run.definition.target}`), badge(run.status), open);
+    card.append(heading, node("p", `${new Date(run.createdAt).toLocaleString()} / ${run.definition.source.kind}: ${run.definition.source.id} / Cleanup: ${run.cleanup.status}`, "muted"));
+    return card;
+  }));
+  if (!testRuns.length) $("test-runs").append(node("p", "No test runs yet.", "empty"));
+  renderTestDetail();
+}
+
+function renderTestDetail() {
+  const run = testRuns.find((entry) => entry.id === selectedTestRun);
+  $("test-detail").hidden = !run;
+  if (!run) return;
+  $("test-detail-title").textContent = `${run.definition.name} / ${run.definition.target} / ${run.status}`;
+  $("test-detail-title").setAttribute("tabindex", "-1");
+  const content = $("test-detail-content");
+  const toolbar = node("div", undefined, "toolbar");
+  const exporting = node("a", "Export JSON report");
+  exporting.href = `/v1/tests/runs/${run.id}/report`;
+  exporting.download = `lcm-test-${run.id}.json`;
+  toolbar.append(exporting);
+  if (["pending", "running"].includes(run.status)) {
+    const cancel = node("button", run.cancelRequested ? "Cancellation requested" : "Cancel run", "danger");
+    cancel.disabled = run.cancelRequested;
+    testAction(cancel, async () => {
+      await api(`/v1/tests/runs/${run.id}/cancel`, "POST", {});
+      await refreshTests();
+    });
+    toolbar.append(cancel);
+  } else {
+    for (const result of run.results.filter((entry) => entry.status !== "passed")) {
+      const retry = node("button", `Retry ${result.platform}`, "secondary");
+      testAction(retry, async () => {
+        const current = session;
+        const review = await api(`/v1/tests/runs/${run.id}/retry`, "POST", { platform: result.platform });
+        if (current === session) showTestReview(review);
+      });
+      toolbar.append(retry);
+    }
+    if (run.resources.some((entry) => !entry.removed)) {
+      const cleanup = node("button", "Clean up tracked resources", "danger");
+      testAction(cleanup, async () => {
+        if (!confirm("Remove only this run's tracked disposable containers? Existing deployments and images will not be deleted.")) return;
+        await api(`/v1/tests/runs/${run.id}/cleanup`, "POST", {});
+        await refreshTests();
+      });
+      toolbar.append(cleanup);
+    }
+  }
+  const wrap = node("div", undefined, "table-wrap");
+  const table = node("table");
+  const head = node("tr");
+  head.append(node("th", "Check"), ...run.results.map((entry) => node("th", entry.platform)));
+  const thead = node("thead"); thead.append(head);
+  const tbody = node("tbody");
+  const names = [...new Set(run.results.flatMap((entry) => entry.checks.map((check) => check.name)))];
+  for (const name of names) {
+    const row = node("tr"); row.append(node("th", name));
+    for (const result of run.results) {
+      const check = result.checks.find((entry) => entry.name === name);
+      const cell = node("td");
+      cell.append(badge(check?.status ?? "skipped"));
+      if (check?.durationMs !== undefined) cell.append(node("small", `${(check.durationMs / 1000).toFixed(2)}s`));
+      if (check?.message) cell.append(node("small", check.message));
+      row.append(cell);
+    }
+    tbody.append(row);
+  }
+  table.append(thead, tbody); wrap.append(table);
+  const diagnostics = node("details");
+  diagnostics.append(node("summary", "View diagnostics, identities, and recorded environment"));
+  diagnostics.append(node("pre", JSON.stringify({
+    runId: run.id, environment: run.environment, definition: run.definition,
+    results: run.results.map(({ platform, imageId, containerId, logs, diagnosticError }) => ({ platform, imageId, containerId, logs, diagnosticError })),
+    resources: run.resources.map(({ platform, deploymentId, containerId, removed }) => ({ platform, deploymentId, containerId, removed }))
+  }, null, 2)));
+  content.replaceChildren(toolbar, node("p", `Cleanup: ${run.cleanup.status}${run.cleanup.errors.length ? ` / ${run.cleanup.errors.join("; ")}` : ""}`,
+    run.cleanup.status === "failed" ? "error" : "muted"), wrap, diagnostics);
+}
+
+function showTestReview(review) {
+  testReview = review;
+  const content = $("test-review-content");
+  content.replaceChildren(node("p", `${review.definition.name} / ${review.definition.target} / ${review.definition.suite}`),
+    node("p", review.effects),
+    node("p", `Application check budget: about ${Math.ceil(review.estimatedDurationMs / 1000)} seconds, plus runtime/cleanup commands (each command timeout: ${review.commandTimeoutMs / 1000}s). Linux: ${review.environment.linuxSession}. Windows: ${review.environment.windowsContext}.`, "muted"),
+    node("p", review.warning, "muted"));
+  for (const result of review.results) {
+    content.append(node("h3", `${result.platform} prerequisites`));
+    for (const check of result.checks.slice(0, 3)) {
+      const line = node("p");
+      line.append(badge(check.status), node("span", ` ${check.name}${check.message ? `: ${check.message}` : ""}`));
+      content.append(line);
+    }
+  }
+  content.append(node("pre", JSON.stringify({ resources: review.resources, definition: review.definition }, null, 2)));
+  $("test-review-dialog").showModal();
+}
+
+testAction($("show-tests"), async () => {
+  $("home").hidden = true; $("test-center").hidden = false;
+  $("test-center-title").focus();
+  configureTests();
+  await Promise.all([checkTestEnvironment(), refreshTests()]);
+});
+$("tests-home").addEventListener("click", () => { $("home").hidden = false; $("test-center").hidden = true; $("show-tests").focus(); });
+testAction($("tests-check"), checkTestEnvironment);
+testAction($("tests-refresh"), refreshTests);
+for (const id of ["test-source-kind", "test-target"]) $(id).addEventListener("change", configureTests);
+$("test-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  void testRequest($("test-review"), async () => {
+    const kind = $("test-source-kind").value;
+    if (!["image", "deployment"].includes(kind)) throw new Error("Build/import the local project first, then select its registered image.");
+    const definition = {
+      name: $("test-name").value, source: { kind, id: $("test-source").value }, target: $("test-target").value,
+      suite: $("test-suite").value, readinessPath: $("test-readiness-path").value,
+      startupTimeoutMs: Number($("test-timeout").value) * 1000, stabilityMs: Number($("test-stability").value) * 1000,
+      assertions: JSON.parse($("test-assertions").value), environment: kind === "image" ? JSON.parse($("test-environment-refs").value) : {}
+    };
+    const current = session;
+    const review = await api("/v1/tests/review", "POST", definition);
+    if (current === session) showTestReview(review);
+  });
+});
+$("test-review-close").addEventListener("click", () => { testReview = undefined; $("test-review-dialog").close(); });
+testAction($("test-run-confirm"), async () => {
+  if (!testReview) throw new Error("Review the execution first.");
+  const current = session;
+  const run = await api("/v1/tests/runs", "POST", { reviewId: testReview.reviewId });
+  if (current !== session) return;
+  testReview = undefined;
+  selectedTestRun = run.id;
+  $("test-review-dialog").close();
+  message("Test run accepted. Follow per-platform results and cleanup status; acceptance is not a pass.");
+  await refreshTests();
+});
 
 $("reconnect").addEventListener("click", () => { void connect(); });
 $("restart-backend").addEventListener("click", async () => {

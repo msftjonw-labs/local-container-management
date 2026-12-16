@@ -172,13 +172,74 @@ export const projectBuild = z.strictObject({
   input: buildProject
 });
 export type ProjectBuild = z.infer<typeof projectBuild>;
+const testPath = z.string().max(256).regex(/^\/(?!\/)[a-zA-Z0-9/_.~-]*$/)
+  .refine((value) => !value.split("/").some((part) => part === "." || part === ".."), "Path traversal is not supported.");
+export const testDefinition = z.strictObject({
+  name: z.string().trim().min(1).max(80),
+  source: z.discriminatedUnion("kind", [
+    z.strictObject({ kind: z.literal("image"), id: identifier }),
+    z.strictObject({ kind: z.literal("deployment"), id: identifier })
+  ]),
+  target,
+  suite: z.enum(["readiness", "functional", "comparison"]),
+  readinessPath: testPath.default("/healthz"),
+  startupTimeoutMs: z.number().int().min(1000).max(120_000).default(30_000),
+  stabilityMs: z.number().int().min(1000).max(30_000).default(2000),
+  assertions: z.array(z.strictObject({
+    path: testPath,
+    status: z.number().int().min(200).max(599),
+    bodyIncludes: z.string().min(1).max(512).optional()
+  })).max(12).default([]),
+  environment: z.record(variable, variable)
+    .refine((value) => Object.keys(value).length <= 32, "At most 32 test environment references are allowed.").default({})
+}).superRefine((value, context) => {
+  if (value.suite === "comparison" && value.target !== "both") {
+    context.addIssue({ code: "custom", message: "Cross-platform comparison requires both platforms." });
+  }
+  if (value.suite !== "readiness" && !value.assertions.length) {
+    context.addIssue({ code: "custom", message: "Functional/comparison suites require at least one assertion." });
+  }
+  if (value.source.kind === "deployment" && Object.keys(value.environment).length) {
+    context.addIssue({ code: "custom", message: "Read-only deployment tests cannot change environment." });
+  }
+});
+export type TestDefinition = z.infer<typeof testDefinition>;
+export const testOutcome = z.enum(["pending", "running", "passed", "failed", "blocked", "skipped", "cancelled", "interrupted"]);
+export const testCheck = z.strictObject({
+  name: z.string(), status: testOutcome, durationMs: z.number().nonnegative().optional(),
+  message: z.string().max(2048).optional()
+});
+export type TestCheck = z.infer<typeof testCheck>;
+export const testRun = z.strictObject({
+  id: z.uuid(), definition: testDefinition, createdAt: z.iso.datetime(),
+  finishedAt: z.iso.datetime().optional(), status: testOutcome,
+  cancelRequested: z.boolean().default(false), retryOf: z.uuid().optional(),
+  environment: z.strictObject({
+    linuxSession: z.string(), windowsContext: z.string(), backendVersion: z.string()
+  }),
+  results: z.array(z.strictObject({
+    platform, status: testOutcome, imageId: runtimeImageId.optional(),
+    containerId: z.string().optional(), checks: z.array(testCheck),
+    logs: z.string().max(8192).optional(), diagnosticError: z.string().max(2048).optional()
+  })),
+  resources: z.array(z.strictObject({
+    platform, deploymentId: identifier, instance,
+    containerId: z.string().optional(), removed: z.boolean().default(false)
+  })),
+  cleanup: z.strictObject({
+    status: z.enum(["not-required", "pending", "running", "passed", "failed"]),
+    errors: z.array(z.string().max(2048)).max(4)
+  })
+});
+export type TestRun = z.infer<typeof testRun>;
 export const state = z.strictObject({
   version: z.literal(1),
   managerId: z.uuid(),
   deployments: z.array(deployment),
   operations: z.array(operation),
   catalog: z.record(identifier, importedImage).default({}),
-  builds: z.array(projectBuild).default([])
+  builds: z.array(projectBuild).default([]),
+  testRuns: z.array(testRun).default([])
 });
 export type State = z.infer<typeof state>;
 

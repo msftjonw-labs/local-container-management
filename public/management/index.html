@@ -10,7 +10,7 @@
 <body>
   <header>
     <a class="brand" href="/">Local Container Management</a>
-    <div class="toolbar"><span id="connection">Disconnected</span><button id="show-history" class="secondary" aria-haspopup="dialog" aria-controls="operation-history" hidden>Operation history</button><button id="restart-backend" class="secondary" hidden>Restart backend</button><button id="stop-backend" class="secondary" hidden>Stop backend</button><button id="disconnect" class="secondary" hidden>Sign out</button></div>
+    <div class="toolbar"><span id="connection">Disconnected</span><button id="show-tests" class="secondary" aria-controls="test-center" hidden>Tests</button><button id="show-history" class="secondary" aria-haspopup="dialog" aria-controls="operation-history" hidden>Operation history</button><button id="restart-backend" class="secondary" hidden>Restart backend</button><button id="stop-backend" class="secondary" hidden>Stop backend</button><button id="disconnect" class="secondary" hidden>Sign out</button></div>
   </header>
   <main>
     <section id="login" class="panel welcome">
@@ -22,6 +22,7 @@
     </section>
     <p id="message" role="status" aria-live="polite"></p>
     <div id="workspace" hidden>
+      <div id="home">
       <div class="heading">
         <div><p class="eyebrow">OVERVIEW</p><h1>Your container workspace</h1></div>
         <button id="refresh" class="secondary">Refresh now</button>
@@ -56,6 +57,46 @@
         </form>
       </section>
     </div>
+    <section id="test-center" hidden aria-labelledby="test-center-title">
+      <div class="heading"><div><p class="eyebrow">HOME / TEST CENTER</p><h1 id="test-center-title" tabindex="-1">Test Center</h1></div><button id="tests-home" class="secondary">Back to home</button></div>
+      <p class="muted">Passing means only the selected checks passed in the recorded environment, not production readiness. Runs continue when this browser closes.</p>
+      <nav class="toolbar test-nav" aria-label="Test Center sections"><a href="#test-environment">Environment checks</a><a href="#test-new">New test run</a><a href="#test-history">Run history</a></nav>
+      <section id="test-environment" class="panel" aria-labelledby="test-environment-title">
+        <div class="heading"><h2 id="test-environment-title">Environment prerequisites</h2><button id="tests-check" class="secondary">Check environment</button></div>
+        <p class="muted">Read-only connectivity checks for the configured WSLc session and Windows Docker context. Image compatibility and required configuration are checked in the execution review. Builders are not needed for registered images.</p>
+        <div id="test-environment-results" class="runtime-grid" role="status">Not checked.</div>
+      </section>
+      <section id="test-new" class="panel" aria-labelledby="test-new-title">
+        <h2 id="test-new-title">New test run</h2>
+        <form id="test-form">
+          <label for="test-name">Run name</label><input id="test-name" required maxlength="80" placeholder="checkout-api">
+          <div class="runtime-grid"><div>
+            <label for="test-source-kind">Application / execution mode</label><select id="test-source-kind"><option value="image">Registered image / isolated (default)</option><option value="deployment">Existing deployment / read-only</option><option value="project">Local project / build and import first</option></select>
+          </div><div>
+            <label for="test-target">Target</label><select id="test-target"><option value="both">Linux + Windows</option><option value="linux">Linux</option><option value="windows">Windows</option></select>
+          </div></div>
+          <p id="test-mode-note" class="muted"></p>
+          <label for="test-source">Registered image or deployment</label><select id="test-source" required></select>
+          <label for="test-suite">Test suite</label><select id="test-suite"><option value="readiness">Readiness</option><option value="functional">Functional</option><option value="comparison">Cross-platform comparison</option><option value="lifecycle" disabled>Lifecycle (future release)</option></select>
+          <label for="test-readiness-path">HTTP readiness path (GET; success = 2xx)</label><input id="test-readiness-path" value="/healthz" required maxlength="256">
+          <div class="runtime-grid"><div><label for="test-timeout">Startup deadline (seconds)</label><input id="test-timeout" type="number" value="30" min="1" max="120" required></div><div><label for="test-stability">Running stability window (seconds)</label><input id="test-stability" type="number" value="2" min="1" max="30" required></div></div>
+          <label for="test-assertions">Functional assertions (JSON array, GET only)</label>
+          <textarea id="test-assertions" rows="4" spellcheck="false">[]</textarea>
+          <p class="muted">Example: [{"path":"/version","status":200,"bodyIncludes":"1.0"}]. Up to 12 assertions, 5 seconds each, body limited to 64 KiB. No URLs, headers, credentials, query strings, or request bodies. Use non-sensitive expected text; response bodies are never retained. Functional/comparison suites require assertions.</p>
+          <label for="test-environment-refs">Isolated test environment references (JSON object)</label><textarea id="test-environment-refs" rows="2" spellcheck="false">{}</textarea>
+          <p class="muted">Example: {"API_KEY":"LCM_TEST_API_KEY"} references the backend process environment. Never enter secret values. No production environment or data mounts are automatically copied. Images declaring VOLUME mounts are blocked to prevent untracked volumes. Image-default settings still apply.</p>
+          <button id="test-review" type="submit">Review and run</button>
+        </form>
+      </section>
+      <section id="test-history" class="panel" aria-labelledby="test-history-title"><div class="heading"><h2 id="test-history-title">Active runs and history</h2><button id="tests-refresh" class="secondary">Refresh results</button></div><p class="muted">One run/cleanup at a time. History retains up to 100 records, including records with resources awaiting cleanup. Cleanup failures are separate from assertion results.</p><div id="test-runs"></div></section>
+      <section id="test-detail" class="panel" hidden aria-labelledby="test-detail-title"><h2 id="test-detail-title"></h2><div id="test-detail-content"></div></section>
+    </section>
+    </div>
+    <dialog id="test-review-dialog" aria-labelledby="test-review-title">
+      <h2 id="test-review-title">Execution review</h2><div id="test-review-content"></div>
+      <p class="muted">Only the resources listed above may be removed by cleanup. Existing deployments are read-only; restart/recreation of them is not supported by this release. GET requests may still have application side effects.</p>
+      <div class="toolbar"><button id="test-run-confirm" type="button">Confirm and run</button><button id="test-review-close" class="secondary" type="button">Cancel review</button></div>
+    </dialog>
     <dialog id="operation-history" aria-labelledby="history-title">
       <div class="heading"><h2 id="history-title">Operation history</h2><div class="toolbar"><button id="clear-history" type="button" class="danger">Clear history</button><button id="close-history" type="button" class="secondary">Close history</button></div></div>
       <p class="muted">Clear history removes completed deployment and build records only. Queued and running work, deployments, and images are retained.</p>

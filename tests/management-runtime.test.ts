@@ -21,6 +21,27 @@ test("configuration supports an empty profile catalog", () => {
   assert.deepEqual(configuration.parse({}).profiles, {});
 });
 
+test("disposable image validation rejects implicit volumes and enforces platform/architecture without pulling", async () => {
+  for (const [metadata, expected] of [
+    [{ Os: "linux", Architecture: "amd64", Config: { Volumes: { "/data": {} } } }, "test_image_volumes"],
+    [{ Os: "linux", Architecture: "amd64" }, "test_image_volumes"],
+    [{ Os: "windows", Architecture: "amd64", Config: {} }, "incompatible_image"],
+    [{ Os: "linux", Architecture: "arm64", Config: {} }, "incompatible_image"],
+    [{ Os: "linux", Architecture: "amd64", Config: {} }, undefined]
+  ] as const) {
+    const commands: Command[] = [];
+    const id = `sha256:${"a".repeat(64)}`;
+    const runtime = new CliRuntime(configuration.parse({}), async (command) => {
+      commands.push(command);
+      return { stdout: JSON.stringify([{ Id: id, ...metadata }]), stderr: "" };
+    });
+    const validating = runtime.validate("linux", { custom: { image: "demo:test", resolvedImage: id, pull: false, environment: {} } }, true);
+    if (expected) await assert.rejects(validating, { code: expected });
+    else assert.equal(await validating, id);
+    assert.deepEqual(commands.map((entry) => entry.args), [["image", "inspect", id]]);
+  }
+});
+
 test("image deletion resolves exact aliases and targets only immutable IDs without force on each runtime", async () => {
   const id = `sha256:${"b".repeat(64)}`;
   for (const platform of ["linux", "windows"] as const) {

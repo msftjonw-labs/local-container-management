@@ -6,7 +6,7 @@ import { state } from "./models.ts";
 import type { State } from "./models.ts";
 
 export class ManagementStore {
-  private value: State = { version: 1, managerId: randomUUID(), deployments: [], operations: [], catalog: {}, builds: [] };
+  private value: State = { version: 1, managerId: randomUUID(), deployments: [], operations: [], catalog: {}, builds: [], testRuns: [] };
   private queue: Promise<void> = Promise.resolve();
   private release: (() => Promise<void>) | undefined;
   private closed = false;
@@ -29,6 +29,26 @@ export class ManagementStore {
         if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
       }
       await this.change((next) => {
+        for (const run of next.testRuns) {
+          if (["pending", "running"].includes(run.status)) {
+            run.status = "interrupted";
+            run.finishedAt = new Date().toISOString();
+            for (const result of run.results) {
+              if (!["pending", "running"].includes(result.status)) continue;
+              result.status = "interrupted";
+              for (const check of result.checks) {
+                if (["pending", "running"].includes(check.status)) {
+                  check.status = "interrupted";
+                  check.message = "Backend stopped before completion.";
+                }
+              }
+            }
+            console.warn(`Test run ${run.id} was interrupted; inspect tracked resources before cleanup.`);
+          }
+          if (run.cleanup.status === "running" || run.cleanup.status === "pending") {
+            run.cleanup = { status: "failed", errors: ["Cleanup was interrupted. Retry cleanup after inspecting tracked resources."] };
+          }
+        }
         for (const build of next.builds) {
           if (!["queued", "running"].includes(build.status)) continue;
           build.status = "interrupted";

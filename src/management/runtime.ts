@@ -60,6 +60,7 @@ export function commandRunner(timeout: number): Runner {
 const row = z.object({ ID: z.string().min(1), Names: z.string().min(1) });
 const inspected = z.object({
   Id: z.string().min(1),
+  Image: runtimeImageId.optional(),
   Name: z.string(),
   Config: z.object({ Image: z.string(), Labels: z.record(z.string(), z.string()).nullish() }),
   State: z.object({
@@ -76,6 +77,7 @@ export interface ContainerView {
   name: string;
   platform: Platform;
   image: string;
+  imageId?: string;
   running: boolean;
   state: string;
   health: string | null;
@@ -96,7 +98,7 @@ export interface Runtime {
   imageIdentity(platform: Platform, reference: string): Promise<{ id: string; references: string[] }>;
   removeImage(platform: Platform, id: string): Promise<void>;
   adopt?(platform: Platform, containerId: string): Promise<Instance>;
-  validate(platform: Platform, instance: Instance): Promise<string | void>;
+  validate(platform: Platform, instance: Instance, disposable?: boolean): Promise<string | void>;
   list(platform: Platform, managerId: string): Promise<ContainerView[]>;
   inspect(platform: Platform, name: string, managerId: string): Promise<ContainerView | undefined>;
   create(platform: Platform, managerId: string, deploymentId: string, instance: Instance): Promise<void>;
@@ -233,16 +235,22 @@ export class CliRuntime implements Runtime {
     return users;
   }
 
-  async validate(platform: Platform, instance: Instance): Promise<string | void> {
+  async validate(platform: Platform, instance: Instance, disposable = false): Promise<string | void> {
     if (instance.custom) {
       const custom = instance.custom;
       if (!custom.resolvedImage && custom.pull) await this.command(platform, ["pull", "--quiet", custom.image]);
       const { stdout } = await this.command(platform, ["image", "inspect", custom.resolvedImage ?? custom.image]);
-      const schema = z.object({ Id: z.string().regex(/^sha256:[a-f0-9]{64}$/), Os: z.string(), Architecture: z.string() });
+      const schema = z.object({
+        Id: runtimeImageId, Os: z.string(), Architecture: z.string(),
+        Config: z.object({ Volumes: z.record(z.string(), z.unknown()).nullish() }).nullish()
+      });
       const result = this.parse(stdout, z.union([schema, z.array(schema).length(1)]));
       const metadata = Array.isArray(result) ? result[0]! : result;
       if (metadata.Os !== platform || metadata.Architecture !== "amd64") {
         throw new ManagementError(400, "incompatible_image", `Select a ${platform}/amd64 image for ${platform}.`);
+      }
+      if (disposable && (!metadata.Config || Object.keys(metadata.Config.Volumes ?? {}).length)) {
+        throw new ManagementError(400, "test_image_volumes", "Disposable tests require image metadata with no declared VOLUME mounts. LCM will not create untracked anonymous volumes.");
       }
       return metadata.Id;
     }
@@ -375,6 +383,7 @@ export class CliRuntime implements Runtime {
     const managed = labels?.[ownerLabel] === managerId;
     return {
       id: value.Id, name: value.Name.replace(/^\//, ""), platform, image: value.Config.Image,
+      ...(value.Image ? { imageId: value.Image } : {}),
       running: value.State.Running,
       state: value.State.Status || (value.State.Running ? "running" : "stopped"),
       health: value.State.Health?.Status ?? null, managed,

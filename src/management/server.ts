@@ -2,7 +2,7 @@ import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
-import { adoptDeployment, buildProject, createDeployment, deleteImage, identifier, inspectProject, ManagementError, platform, publicError, target, targetRequest, updateDeployment } from "./models.ts";
+import { adoptDeployment, buildProject, createDeployment, deleteImage, identifier, inspectProject, ManagementError, platform, publicError, target, targetRequest, testDefinition, updateDeployment } from "./models.ts";
 import type { Operation } from "./models.ts";
 import type { ManagementService } from "./service.ts";
 import { dashboardAsset } from "./assets.ts";
@@ -200,6 +200,36 @@ export function createManagementApi(
         clearInterval(keepAlive);
         dashboardConnections.delete(response);
       });
+    } else if (method === "GET" && path === "/v1/tests/environment") {
+      const input = z.strictObject({ target: target.default("both") }).parse(query);
+      json(response, 200, await service.tests.environmentChecks(input.target));
+    } else if (method === "POST" && path === "/v1/tests/review") {
+      z.strictObject({}).parse(query);
+      json(response, 200, await service.tests.review(testDefinition.parse(await body(request))));
+    } else if (method === "GET" && path === "/v1/tests/runs") {
+      z.strictObject({}).parse(query);
+      json(response, 200, await service.tests.list());
+    } else if (method === "POST" && path === "/v1/tests/runs") {
+      z.strictObject({}).parse(query);
+      const input = z.strictObject({ reviewId: z.uuid() }).parse(await body(request));
+      const run = await service.tests.submit(input.reviewId);
+      response.setHeader("Location", `/v1/tests/runs/${run.id}`);
+      json(response, 202, run);
+    } else if (/^\/v1\/tests\/runs\/[^/]+(?:\/(?:cancel|cleanup|retry|report))?$/.test(path)) {
+      const match = /^\/v1\/tests\/runs\/([^/]+)(?:\/(cancel|cleanup|retry|report))?$/.exec(path)!;
+      const id = z.uuid().parse(match[1]);
+      const action = match[2];
+      z.strictObject({}).parse(query);
+      if (method === "GET" && (!action || action === "report")) {
+        if (action === "report") response.setHeader("Content-Disposition", `attachment; filename="lcm-test-${id}.json"`);
+        json(response, 200, await service.tests.get(id));
+      } else if (method === "POST" && (action === "cancel" || action === "cleanup")) {
+        z.strictObject({}).parse(await body(request));
+        json(response, 202, action === "cancel" ? await service.tests.cancel(id) : await service.tests.requestCleanup(id));
+      } else if (method === "POST" && action === "retry") {
+        const input = z.strictObject({ platform }).parse(await body(request));
+        json(response, 200, await service.tests.retryReview(id, input.platform));
+      } else throw new ManagementError(404, "not_found", "Test Center route does not exist.");
     } else if (method === "GET" && path === "/v1/build-environment") {
       const input = z.strictObject({ target: target.default("both") }).parse(query);
       json(response, 200, await service.buildEnvironment(input));

@@ -204,6 +204,39 @@ async function fixture(
   };
 }
 
+test("Test Center uses authenticated APIs, validates definitions and records blocked runs without runtime mutations", async (t) => {
+  const f = await fixture(t);
+  assert.equal((await f.fetch(`${f.base}/v1/tests/runs`)).status, 401);
+  const environment = await (await f.request("/v1/tests/environment?target=both")).json();
+  assert.equal(environment.backend, "available");
+  assert.equal(environment.platforms.length, 2);
+  assert.equal((await f.request("/v1/tests/review", "POST", {
+    name: "unsafe", source: { kind: "image", id: "demo" }, target: "linux", suite: "readiness",
+    readinessPath: "//example.com"
+  })).status, 400);
+  f.runtime.failValidation = true;
+  const review = await (await f.request("/v1/tests/review", "POST", {
+    name: "blocked run", source: { kind: "image", id: "demo" }, target: "both", suite: "readiness"
+  })).json();
+  assert.ok(review.results.every((entry: { status: string }) => entry.status === "blocked"));
+  const response = await f.request("/v1/tests/runs", "POST", { reviewId: review.reviewId });
+  assert.equal(response.status, 202);
+  const run = await response.json();
+  assert.equal(response.headers.get("location"), `/v1/tests/runs/${run.id}`);
+  for (let attempt = 0; attempt < 100; attempt++) {
+    if ((await f.service.tests.get(run.id)).status === "blocked") break;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  const exported = await f.request(`/v1/tests/runs/${run.id}/report`);
+  assert.equal(exported.status, 200);
+  assert.match(exported.headers.get("content-disposition") ?? "", /attachment.*\.json/);
+  assert.equal((await exported.json()).status, "blocked");
+  assert.equal((await (await f.request("/v1/tests/runs")).json()).length, 1);
+  await f.request("/v1/operations", "DELETE");
+  assert.equal((await (await f.request("/v1/tests/runs")).json()).length, 1);
+  assert.ok(f.runtime.calls.every((call) => call.startsWith("validate:")));
+});
+
 test("API launches open the dashboard once after completion; reads, stop, delete and dashboard actions do not", async (t) => {
   let opened = 0;
   const f = await fixture(t, config, undefined, async () => { opened++; });

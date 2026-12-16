@@ -40,6 +40,12 @@ td { max-width: 300px; overflow-wrap: anywhere; }
 .badge { display: inline-block; font-size: 12px; padding: 4px 8px; border-radius: 5px; background: #edf0fc; color: #3c4f8a; }
 .succeeded, .running { background: #e5f2e9; color: #24633d; }
 .failed, .partial, .interrupted { background: #fff0e8; color: #963b17; }
+.passed { background: #e5f2e9; color: #24633d; }
+.blocked, .cancelled, .skipped { background: #f5eee0; color: #725317; }
+.test-nav { margin-bottom: 20px; gap: 24px; }
+#test-review-dialog { width: min(850px, calc(100vw - 32px)); max-height: calc(100vh - 48px); overflow-y: auto; }
+#test-center section { scroll-margin-top: 20px; }
+#test-center input[type="checkbox"] { width: auto; }
 .deployment, .operation { border-top: 1px solid #e8ede7; padding: 18px 0; }
 .deployment:first-child, .operation:first-child { border-top: 0; }
 .deployment select { max-width: 210px; margin: 0; }

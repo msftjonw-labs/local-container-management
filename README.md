@@ -138,6 +138,13 @@ deployment rather than disabling sandbox policies for every project.
 
 ## 5. How to interact with the frontend UI
 
+### Test Center
+
+Select **Tests** on the homepage to check prerequisites, review and run disposable
+image tests or read-only existing-deployment checks, and inspect persisted
+Linux/Windows results. See [Test Center](docs/test-center.md) for safety boundaries,
+HTTP assertions, cleanup/recovery, API routes, and feature-branch validation.
+
 ### Command line
 
 Packaging also creates `release\lcm.cmd` and `release\cli.cjs`. The per-user installer copies

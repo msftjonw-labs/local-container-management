@@ -14,7 +14,7 @@ async function dashboard({ blockedClose = false, slowInventory = false } = {}) {
       addEventListener(name, callback) { this.listeners.set(name, callback); },
       append(...children) { this.options.push(...children); },
       replaceChildren(...children) { this.options = children; },
-      close() {}, showModal() {}, setAttribute() {}
+      close() { this.open = false; }, showModal() { this.open = true; }, setAttribute() {}, focus() {}
     };
   }
   const get = (id) => {
@@ -29,6 +29,13 @@ async function dashboard({ blockedClose = false, slowInventory = false } = {}) {
   let timerId = 0;
   const timers = new Map();
   const calls = [];
+  let testRun;
+  const review = {
+    reviewId: "test-review", definition: { name: "app checks", source: { kind: "image", id: "demo" }, target: "both", suite: "comparison" },
+    environment: { linuxSession: "default", windowsContext: "configured" }, estimatedDurationMs: 120000, commandTimeoutMs: 120000,
+    results: [{ platform: "linux", checks: [{ name: "Runtime connectivity", status: "passed" }] }],
+    resources: [], effects: "Disposable containers only.", warning: "GET endpoints must be safe."
+  };
   const streams = [];
   class Events {
     listeners = new Map();
@@ -51,6 +58,15 @@ async function dashboard({ blockedClose = false, slowInventory = false } = {}) {
     confirm: () => true,
     async fetch(path, init) {
       calls.push({ path, init });
+      if (path === "/v1/tests/environment?target=both") return Response.json({ platforms: [{ platform: "linux", available: true, selection: "default" }] });
+      if (path === "/v1/tests/review") return Response.json(review);
+      if (path === "/v1/tests/runs" && init.method === "POST") {
+        testRun = { id: "test-run", ...review, createdAt: new Date().toISOString(), status: "running",
+          cleanup: { status: "pending", errors: [] }, results: [{ platform: "linux", checks: [], status: "running" }] };
+        return Response.json(testRun);
+      }
+      if (path === "/v1/tests/runs") return Response.json(testRun ? [testRun] : []);
+      if (path === "/v1/profiles") return Response.json([{ id: "demo", platforms: ["linux", "windows"], linux: { containerPort: 8080 }, windows: { containerPort: 8080 } }]);
       if (path === "/v1/backend") {
         if (unavailable) throw new TypeError("Backend unavailable");
         return Response.json({ instanceId });
@@ -138,4 +154,47 @@ test("slow runtime inventory does not hide the connected workspace or block back
   await flush();
   assert.equal(ui.closeAttempts(), 1);
   assert.equal(ui.get("connection").textContent, "Backend stopped");
+});
+
+test("Test Center requires an execution review before submission and leaving the page does not cancel runs", async () => {
+  const ui = await dashboard();
+  ui.get("test-target").value = "both";
+  ui.get("test-source-kind").value = "image";
+  ui.get("show-tests").listeners.get("click")();
+  await flush();
+  assert.equal(ui.get("home").hidden, true);
+  assert.equal(ui.get("test-center").hidden, false);
+  assert.ok(ui.calls.some(({ path }) => path === "/v1/tests/environment?target=both"));
+  assert.ok(!ui.calls.some(({ path, init }) => path === "/v1/tests/runs" && init.method === "POST"));
+  for (const [id, value] of Object.entries({
+    "test-name": "app checks", "test-source": "demo", "test-suite": "comparison", "test-readiness-path": "/healthz",
+    "test-timeout": "30", "test-stability": "2", "test-assertions": '[{"path":"/version","status":200}]', "test-environment-refs": "{}"
+  })) ui.get(id).value = value;
+  ui.get("test-form").listeners.get("submit")({ preventDefault() {} });
+  await flush();
+  assert.equal(ui.get("test-review-dialog").open, true);
+  const payload = JSON.parse(ui.calls.find(({ path }) => path === "/v1/tests/review").init.body);
+  assert.equal(payload.source.kind, "image");
+  assert.equal(payload.startupTimeoutMs, 30000);
+  assert.ok(!ui.calls.some(({ path, init }) => path === "/v1/tests/runs" && init.method === "POST"));
+  ui.get("test-run-confirm").listeners.get("click")();
+  await flush();
+  assert.equal(ui.get("test-review-dialog").open, false);
+  assert.equal(ui.get("test-detail").hidden, false);
+  assert.match(ui.get("test-detail-title").textContent, /app checks.*running/);
+  ui.get("tests-home").listeners.get("click")();
+  assert.equal(ui.get("test-center").hidden, true);
+  assert.equal(ui.get("home").hidden, false);
+  assert.ok(!ui.calls.some(({ path }) => path.endsWith("/cancel")));
+});
+
+test("sign-out removes Test Center results and closes execution review", async () => {
+  const ui = await dashboard();
+  ui.get("test-review-dialog").showModal();
+  ui.get("disconnect").listeners.get("click")();
+  await flush();
+  assert.equal(ui.get("show-tests").hidden, true);
+  assert.equal(ui.get("test-center").hidden, true);
+  assert.equal(ui.get("test-review-dialog").open, false);
+  assert.equal(ui.get("test-detail").hidden, true);
 });

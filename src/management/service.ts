@@ -9,6 +9,7 @@ import { ManagementEvents } from "./events.ts";
 import { inspectLocalProject } from "./projects.ts";
 import type { BuilderEnvironment, ProjectBuilder } from "./projects.ts";
 import { buildApiVersion, buildFeatures, lcmVersion } from "./capabilities.ts";
+import { TestCenter, testWorkActive } from "./test-center.ts";
 
 function imageMatchesReference(image: Pick<RuntimeImage, "id" | "references">, reference: string): boolean {
   const key = imageReferenceKey(reference);
@@ -48,6 +49,7 @@ async function availableLinuxPort(reserved: ReadonlySet<number>): Promise<number
 }
 
 export class ManagementService {
+  readonly tests: TestCenter;
   private queue: Promise<void> = Promise.resolve();
   private accepting = true;
   private failed = false;
@@ -74,6 +76,15 @@ export class ManagementService {
     this.events = events;
     this.builder = builder;
     this.configurationPath = configurationPath;
+    this.tests = new TestCenter(config, store, runtime, (work) => {
+      const task = this.queue.then(async () => { if (!this.failed) await work(); });
+      this.queue = task.catch((error: unknown) => {
+        this.accepting = false;
+        this.failed = true;
+        this.tests.stopAccepting();
+        this.onFatal(error);
+      });
+    }, availableLinuxPort);
   }
 
   async profiles() {
@@ -142,6 +153,9 @@ export class ManagementService {
       return await this.store.change(async (state) => {
       if (!this.accepting) throw new ManagementError(503, "service_unavailable", "The management service is stopping or requires recovery.");
       const os = input.platform;
+      if (state.testRuns.some((run) => testWorkActive(run) || run.resources.some((resource) => !resource.removed && resource.platform === os))) {
+        throw new ManagementError(409, "image_busy", "Tests or tracked test resources still reference runtime images. Complete cleanup first.");
+      }
       if ([...state.builds, ...state.operations].some((entry) =>
         platforms(entry.target).includes(os) && ["queued", "running"].includes(entry.status))) {
         throw new ManagementError(409, "image_busy", "Builds or deployment operations are queued/running on this platform. Wait for them to finish.");
@@ -206,6 +220,10 @@ export class ManagementService {
     if (!snapshot.adopted || snapshot.adopted.id !== input.containerId) throw new ManagementError(502, "runtime_output_invalid", "Runtime adoption did not return the selected container identity.");
     const deployment = await this.store.change((state) => {
       if (!this.accepting) throw new ManagementError(503, "service_unavailable", "The management service is stopping.");
+      if (state.testRuns.some(testWorkActive)) throw new ManagementError(409, "test_busy", "Wait for Test Center before adopting containers.");
+      if (state.testRuns.some((run) => run.resources.some((resource) => !resource.removed && resource.deploymentId === input.id))) {
+        throw new ManagementError(409, "test_resource_reserved", "This identifier belongs to tracked Test Center resources.");
+      }
       if (state.deployments.some((entry) => entry.id === input.id)) throw new ManagementError(409, "deployment_exists", "Choose a new deployment ID for the adopted container.");
       if (state.deployments.some((entry) => entry.instances[input.platform]?.adopted?.id === input.containerId)) {
         throw new ManagementError(409, "container_already_managed", "This container is already registered with LCM.");
@@ -304,6 +322,7 @@ export class ManagementService {
     const inspected = await inspectLocalProject(input.projectDirectory);
     const normalized = { ...input, projectDirectory: inspected.directory };
     const build = await this.store.change((state) => {
+      if (state.testRuns.some(testWorkActive)) throw new ManagementError(409, "test_busy", "Wait for Test Center to finish before building.");
       if (Object.hasOwn(this.config.profiles, input.id)) throw new ManagementError(409, "image_exists", "This name belongs to a configured image. Choose a new image name.");
       if (state.builds.some((entry) => entry.imageId === input.id && ["queued", "running"].includes(entry.status))) {
         throw new ManagementError(409, "build_busy", "A build for this image name is already in progress.");
@@ -446,6 +465,10 @@ export class ManagementService {
     }
     const selected = platforms(target);
     const operation = await this.store.change(async (state) => {
+      if (state.testRuns.some(testWorkActive)) throw new ManagementError(409, "test_busy", "Wait for Test Center checks and cleanup before changing deployments.");
+      if (state.testRuns.some((run) => run.resources.some((resource) => !resource.removed && resource.deploymentId === id))) {
+        throw new ManagementError(409, "test_resource_reserved", "This identifier belongs to tracked Test Center resources. Use Test Center cleanup.");
+      }
       if (state.operations.some((entry) => entry.deploymentId === id && ["queued", "running"].includes(entry.status))) {
         throw new ManagementError(409, "deployment_busy", "Another operation is in progress for this deployment.");
       }
@@ -692,11 +715,13 @@ export class ManagementService {
   async hasActiveWork(): Promise<boolean> {
     const saved = await this.store.read();
     return saved.operations.some((entry) => ["queued", "running"].includes(entry.status)) ||
-      saved.builds.some((entry) => ["queued", "running"].includes(entry.status));
+      saved.builds.some((entry) => ["queued", "running"].includes(entry.status)) ||
+      saved.testRuns.some(testWorkActive);
   }
 
   stopAccepting(): void {
     this.accepting = false;
+    this.tests.stopAccepting();
   }
 
   async close(): Promise<void> {
