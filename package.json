@@ -9,6 +9,7 @@
   "scripts": {
     "build": "tsc",
     "check": "tsc -p tsconfig.test.json",
+    "cli": "node src/cli/main.ts",
     "management:start": "node dist/management/main.js",
     "management:dev": "node --watch src/management/main.ts",
     "management:package": "node scripts/package-management.mjs",

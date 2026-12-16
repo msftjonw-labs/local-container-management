@@ -98,7 +98,7 @@ test("runtime errors give safe platform/account/session guidance while retaining
   }
 });
 
-function fixture(owned = true, settings = config) {
+function fixture(owned = true, settings = config, containerId = "abc123") {
   const commands: Command[] = [];
   let exists = false;
   let running = true;
@@ -113,11 +113,11 @@ function fixture(owned = true, settings = config) {
     switch (args[0]) {
       case "info": stdout = '{"OSType":"windows","Architecture":"x86_64"}'; break;
       case "ps":
-        stdout = exists ? `${JSON.stringify({ ID: "abc123", Names: name })}\n` : "";
+        stdout = exists ? `${JSON.stringify({ ID: containerId, Names: name })}\n` : "";
         break;
       case "inspect":
         stdout = JSON.stringify([{
-          Id: "abc123", Name: `/${name}`,
+          Id: containerId, Name: `/${name}`,
           Config: { Image: "app:local", Env: [`Api__Key=${secret}`], Labels: {
             "io.cross-platform.management": owned ? manager : "someone-else",
             "io.cross-platform.deployment": "demo"
@@ -194,6 +194,28 @@ test("mutation rejects unowned containers and delete never requests volume remov
   const mutations = owned.commands.filter((command) => command.args.includes("rm") || command.args.includes("stop"));
   assert.equal(mutations.length, 2);
   assert.ok(mutations.every((command) => !command.args.includes("--volumes") && !command.args.includes("-v")));
+});
+
+test("identity-guarded lifecycle operations use immutable IDs and reject replacements or missing containers", async () => {
+  const selected = "a".repeat(64);
+  for (const os of ["linux", "windows"] as const) {
+    const f = fixture(true, config, selected);
+    f.setExists(true);
+    await f.runtime.stop(os, manager, "demo", undefined, selected);
+    await f.runtime.start(os, manager, "demo", undefined, selected);
+    await f.runtime.remove(os, manager, "demo", undefined, selected);
+    const mutations = f.commands.map((command) => os === "windows" ? command.args.slice(2) : command.args)
+      .filter((args) => ["start", "stop", "rm"].includes(args[0]!));
+    assert.deepEqual(mutations, [["stop", selected], ["start", selected], ["stop", selected], ["rm", selected]]);
+    for (const exists of [true, false]) {
+      const changed = fixture(true, config, selected);
+      changed.setExists(exists);
+      for (const action of ["start", "stop", "remove"] as const) {
+        await assert.rejects(changed.runtime[action](os, manager, "demo", undefined, "b".repeat(64)), { code: "container_changed" });
+      }
+      assert.ok(changed.commands.every((command) => !command.args.some((arg) => ["start", "stop", "rm"].includes(arg))));
+    }
+  }
 });
 
 test("Windows endpoint discovery uses Docker network inspection and logs redact profile secrets", async () => {

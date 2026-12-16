@@ -133,6 +133,138 @@ deployment rather than disabling sandbox policies for every project.
 
 ## 5. How to interact with the frontend UI
 
+### Command line
+
+Packaging also creates `release\lcm.cmd` and `release\cli.cjs`. The per-user installer copies
+them beside the pinned `node.exe`; no global Node installation, PowerShell launcher or PATH
+changes are needed. From any PowerShell terminal:
+
+```powershell
+$lcm = Join-Path $env:LOCALAPPDATA 'LocalContainerManagement\lcm.cmd'
+& $lcm backend start
+& $lcm frontend launch
+& $lcm backend restart
+& $lcm backend stop
+```
+
+- `frontend launch` opens the dashboard in the default browser **only if the backend is already
+  reachable**. It never starts, stops or restarts the backend. If it is offline, run `backend start`
+  first. `dashboard open` is an alias for `frontend launch`.
+- `backend start` starts the shared backend headlessly; `backend status` never starts it.
+- `backend restart` gracefully restarts the **shared backend** and waits for a new instance.
+  Already-open authenticated dashboards reconnect using their existing session and automatically
+  refresh their inventory/status. It does not open duplicate browser tabs or require manual refreshing.
+- `backend stop` gracefully stops the **shared backend** and notifies open dashboards to close.
+  Browsers can refuse programmatic tab closing. In that case the page instead clearly shows that
+  the backend is stopping/stopped and that it is safe to close the tab manually. This does not close
+  unrelated browser tabs or the browser application.
+- Neither backend restart nor stop stops running containers. Accepted jobs drain before shutdown;
+  dashboard notifications arrive when shutdown/restart begins. Other MCP clients disconnect, and
+  an auto-starting MCP client can start the backend again on its next request.
+
+The former `frontend start|restart|stop` verbs have been replaced by these commands. This behavior
+requires the rebuilt backend and dashboard assets; reopen dashboards loaded before upgrading once
+with `frontend launch`. Lifecycle notifications are authenticated and do not keep an otherwise-idle
+backend alive. A dropped connection is retried automatically; an expired session requires a fresh
+sign-in link from `frontend launch`. The workspace can display connection status even while runtime
+inventory is still loading.
+
+When working in this repository, use `.\release\lcm.cmd`, or
+`npm.cmd run cli -- <arguments>` with Node 24. `--help` lists every command and option.
+The CLI uses the same REST APIs, credentials/settings discovery, durable jobs and runtime
+implementations as MCP and the dashboard. It does not duplicate Docker/WSLc lifecycle code.
+It never changes the selected Windows account, elevates, or bypasses a sandbox.
+
+```powershell
+& $lcm doctor --target linux
+& $lcm setup --register both                 # Repair user MCP registration after installation
+& $lcm project inspect 'C:\src\my-api' --target linux
+& $lcm project build 'C:\src\my-api' --id my-api --target linux --no-wait --json
+& $lcm image list                           # Approved configured/imported images
+& $lcm image list --platform windows        # Also show the Windows runtime image cache
+& $lcm deployment create my-api --image my-api --target linux --dashboard never
+& $lcm deployment list
+& $lcm deployment show my-api
+& $lcm deployment update my-api --image next-api --target linux
+& $lcm deployment restart my-api --target linux
+& $lcm deployment stop my-api --target linux
+& $lcm deployment delete my-api --target linux
+& $lcm container list --target both
+& $lcm container inspect '<exact-container-name-or-full-id>' --platform linux --json
+& $lcm container stop '<exact-container-name-or-full-id>' --platform linux
+& $lcm container start '<exact-container-name-or-full-id>' --platform linux --dashboard never
+& $lcm container restart '<exact-container-name-or-full-id>' --platform windows --no-wait
+& $lcm container adopt '<existing-container-name-or-full-id>' --platform linux --id imported-app
+& $lcm container logs my-api --platform linux --tail 100
+& $lcm job list --kind build
+& $lcm job show '<job-uuid>' --kind build
+& $lcm job wait '<job-uuid>' --kind build --timeout 1800 --json
+```
+
+`project launch <path> --id <new-id> --target linux|windows|both` is a build/import-and-create
+shortcut. It deploys only after the entire build succeeds, uses that ID for both the imported
+image and deployment, and rejects `--no-wait`; asynchronous workflows use separate build/create
+commands. IDs must be unused for their selected platforms. It does not replace existing deployments.
+Project commands support per-platform builder, Dockerfile, Dockerfile-mode and container-port
+options; run `--help` for their exact names. `doctor` checks builder and import-runtime readiness;
+`project inspect` additionally validates source/build plans.
+
+Build/deployment mutations require an explicit `--target linux|windows|both`. Container commands
+other than `list` require `--platform linux|windows`. Updates require `--image` and/or
+`--linux-host-port`. Stop/delete never remove volumes; restart/update may recreate a container
+and discard its writable layer. `container list` includes unmanaged containers; add `--id` to
+scope it to one managed deployment. Runtime permissions and errors remain visible.
+`container inspect` returns the selected container's normalized runtime snapshot (identity, platform,
+image, running/state/health, LCM ownership/deployment and application URL when available), not raw
+Docker/WSLc configuration or secret environment values. It can inspect managed or unmanaged containers.
+New inspect/start/stop/restart/adopt commands accept only an **exact name or full ID** on the explicitly
+selected platform; abbreviated ID prefixes are not resolved. Human inventory output includes full IDs.
+
+`container start|stop|restart` reuse the owning deployment's lifecycle API for that single platform.
+They reject unmanaged containers rather than silently adopting them. The selected immutable ID is
+persisted with the queued job and verified before acting; a removed/replaced container fails with
+`container_changed`. Runtime mutations use the verified ID, not a possibly reused name. These commands
+require a backend advertising `container-identity-actions`; stop an old backend and start the updated
+executable before testing them. They support the usual wait/timeout/JSON options, `--no-wait`, and
+`--dashboard never`. **Restart recreates the selected container**, following LCM deployment semantics;
+back up writable-layer data first and refresh inventory afterwards to obtain the replacement ID/name.
+
+`container adopt <name-or-id> --platform <platform> --id <new-deployment>` explicitly registers the
+existing immutable identity without stopping or replacing it. The backend preserves supported image,
+environment, TCP port and restart settings, and rejects mounts/unsupported overrides rather than
+discarding them. Already-managed containers are rejected. Adoption returns the deployment immediately
+(no queued job or `--no-wait`) and does not open the dashboard. No runtime namespace is created.
+The existing `container logs` command continues to take a **managed deployment ID**, not a runtime
+container ID/name.
+
+`setup` only repairs user MCP registration (JSONC-preserving, with backups); provision credentials
+and install binaries using the installation steps above first. It does not modify PATH or host policy.
+
+For automation, `--json` writes exactly one result to stdout:
+`{"schemaVersion":1,"ok":true,"command":"...","data":...}`. Errors use `ok:false` and
+`error:{code,message,job?}`; failed/partial terminal jobs retain their complete result in `data`.
+No banners, progress or credentials are written to JSON stdout. `--non-interactive` is accepted;
+all commands already run without prompts. Keep credentials in the protected settings/credential
+files or existing supported environment variables, never command-line arguments.
+
+Build/deployment and container lifecycle commands wait by default (300 seconds, configurable with `--timeout` up to
+7,200 seconds). `--no-wait` returns the accepted job with its ID; resume with `job wait --kind`.
+Timeout/Ctrl+C stop waiting, not backend work; the last known job is retained when available.
+Mutations are submitted once and never retried automatically after a transport failure: consult
+job history before retrying an ambiguous submission. Exit codes: `0` success/accepted,
+`1` operational/terminal-job failure, `2` invalid arguments/configuration, `3` partial success,
+`4` wait timeout, `130` cancellation. An offline `backend status` returns `1`.
+
+`--dashboard never` suppresses action-triggered opening **in the backend**, even for `--no-wait`
+or a disconnected caller. The default `auto` preserves MCP-style successful launch opening.
+Suppression requires a backend advertising `cli-dashboard-policy`; older backends fail explicitly
+before submitting a deployment. This policy does not suppress explicit `frontend launch`/`dashboard open`.
+To generate optional PowerShell completions without modifying your profile:
+
+```powershell
+& $lcm completion powershell | Out-String | Invoke-Expression
+```
+
 ### Linux WSLc session lifecycle
 
 Leave `wslcSession` unset for normal operation. Without `--session`, WSLc opens or creates
@@ -170,7 +302,7 @@ executable still opens or reopens the dashboard; `--headless` suppresses startup
 without disabling later action-triggered opening.
 
 Dashboard and MCP deployments share the same Container inventory and lifecycle controls.
-Use MCP `create_deployment` rather than launching containers with direct CLI commands.
+Use MCP `create_deployment` or `lcm deployment create` rather than unmanaged Docker/WSLc run commands.
 MCP-created deployments immediately have Start, Stop, logs, Edit, Restart and Delete in the
 dashboard, without an additional registration button or prompt. Backend registration of a
 specific existing container can preserve its exact running identity without replacement;

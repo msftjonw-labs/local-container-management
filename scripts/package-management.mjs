@@ -39,6 +39,16 @@ async function main() {
       define: { "import.meta.url": "mcpModuleUrl" },
       banner: { js: 'const mcpModuleUrl = require("node:url").pathToFileURL(__filename).href;' }
     });
+    const cli = await build({
+      absWorkingDir: root, entryPoints: ["src/cli/main.ts"], outfile: join(work, "cli.cjs"),
+      bundle: true, platform: "node", target: "node24", format: "cjs", metafile: true, legalComments: "eof",
+      // jsonc-parser's UMD entry aliases require, leaving unbundled relative imports.
+      mainFields: ["module", "main"],
+      define: { "import.meta.url": "cliModuleUrl" },
+      banner: { js: 'const cliModuleUrl = require("node:url").pathToFileURL(__filename).href;' }
+    });
+    const cliSmoke = await execute(runtime, [join(work, "cli.cjs"), "--version", "--json"], { timeout: 15_000 });
+    assert.equal(JSON.parse(cliSmoke.stdout).schemaVersion, 1);
     const bundle = join(work, "management.cjs");
     const result = await build({
       absWorkingDir: root,
@@ -90,7 +100,7 @@ async function main() {
     assert.ok(verifiedResources.entries.some((entry) => entry.type === 10 && entry.id === "NODE_SEA_BLOB"));
     assert.ok(binary.includes(Buffer.from(`${fuse}:1`)), "SEA activation fuse was lost.");
 
-    const notices = await licenseNotices([...new Set([...Object.keys(result.metafile.inputs), ...Object.keys(mcp.metafile.inputs)])], runtime);
+    const notices = await licenseNotices([...new Set([...Object.keys(result.metafile.inputs), ...Object.keys(mcp.metafile.inputs), ...Object.keys(cli.metafile.inputs)])], runtime);
     await writeFile(join(output, "THIRD-PARTY-NOTICES.txt"), notices);
     const settings = {
       port: 9091,
@@ -109,6 +119,8 @@ async function main() {
     await rename(join(output, "LocalContainerManagement.exe.tmp"), join(output, "LocalContainerManagement.exe"));
     await copyFile(helper, join(output, "LCMCredentials.exe"));
     await copyFile(join(work, "mcp.cjs"), join(output, "mcp.cjs"));
+    await copyFile(join(work, "cli.cjs"), join(output, "cli.cjs"));
+    await copyFile(join(root, "scripts", "lcm.cmd"), join(output, "lcm.cmd"));
     await copyFile(runtime, join(output, "node.exe"));
     const sha256 = createHash("sha256").update(binary).digest("hex");
     await writeFile(join(output, "LocalContainerManagement.exe.sha256"), `${sha256}  LocalContainerManagement.exe\n`);

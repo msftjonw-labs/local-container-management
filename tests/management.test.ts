@@ -19,6 +19,8 @@ import { DashboardSessions } from "../src/management/sessions.ts";
 import { ManagementEvents } from "../src/management/events.ts";
 import type { ProjectBuilder } from "../src/management/projects.ts";
 import { BuildKitProjects } from "../src/management/projects.ts";
+import { executeCli } from "../src/cli/commands.ts";
+import { readMcpSettings } from "../src/mcp/client.ts";
 
 const apiKey = "management-test-secret-with-at-least-32-characters";
 const config = configuration.parse({
@@ -184,7 +186,7 @@ async function fixture(
     throw new Error("Project build did not finish.");
   }
   return {
-    store, service, runtime, request, base, directory, complete, completeBuild, fetch: localFetch, agent, sessions,
+    store, service, runtime, request, base, directory, complete, completeBuild, fetch: localFetch, agent, sessions, server,
     advanceTime: (milliseconds: number) => { now += milliseconds; }
   };
 }
@@ -229,6 +231,39 @@ test("API launches open the dashboard once after completion; reads, stop, delete
   }));
   await f.service.close();
   assert.equal(opened, 4, "An already-open dashboard must not open another tab.");
+});
+
+test("CLI dashboard suppression persists after no-wait and does not change default API behavior", async (t) => {
+  let opened = 0;
+  const f = await fixture(t, config, undefined, async () => { opened++; });
+  let release!: () => void;
+  f.runtime.gate = new Promise<void>((resolve) => { release = resolve; });
+  const submitted = await executeCli(["deployment", "create", "quiet", "--image", "demo", "--target", "both",
+    "--dashboard", "never", "--no-wait"], new AbortController().signal, {
+    load: async () => ({ config: readMcpSettings({ Management__ApiKey: apiKey, LCM__Url: f.base }) }),
+    start: async () => {},
+    fetcher: async (url, init) => f.fetch(String(url), init)
+  });
+  assert.equal(submitted.exitCode, 0);
+  const queued = submitted.result.data as { id: string; status: string };
+  assert.equal(queued.status, "queued");
+  release();
+  await f.complete(Response.json(queued, { status: 202, headers: { Location: `/v1/operations/${queued.id}` } }));
+  const quiet = (path: string, body: unknown, method = "POST") => f.fetch(`${f.base}${path}`, {
+    method, headers: { "X-Api-Key": apiKey, "Content-Type": "application/json", "X-LCM-Dashboard": "never" },
+    body: JSON.stringify(body)
+  });
+  await f.complete(await quiet("/v1/deployments/quiet/restart", { target: "both" }));
+  await f.complete(await quiet("/v1/deployments/quiet", { target: "both", profile: "next" }, "PATCH"));
+  await f.complete(await quiet("/v1/deployments/quiet/start", { target: "both" }));
+  assert.equal(opened, 0);
+  const invalid = await f.fetch(`${f.base}/v1/deployments/quiet/restart`, {
+    method: "POST", headers: { "X-Api-Key": apiKey, "Content-Type": "application/json", "X-LCM-Dashboard": "sometimes" },
+    body: JSON.stringify({ target: "both" })
+  });
+  assert.equal(invalid.status, 400);
+  await f.complete(await f.request("/v1/deployments/quiet/start", "POST", { target: "both" }));
+  await t.waitFor(() => opened === 1);
 });
 
 test("partial launches open the dashboard but fully failed launches do not", async (t) => {
@@ -461,6 +496,59 @@ test("backend controls require authentication and same-origin intent and run onl
   assert.deepEqual(actions, ["restart"]);
 });
 
+test("authenticated dashboard event streams receive CLI restart/stop notifications without keeping the backend active", async (t) => {
+  let notify: (action: "restart" | "stop") => void = () => {};
+  let active = 0;
+  let touched = 0;
+  const f = await fixture(t, config, (action) => () => notify(action), undefined, undefined, {
+    touch: () => { touched++; },
+    beginRequest: () => { active++; return () => { active--; }; }
+  });
+  notify = f.server.notifyLifecycle;
+  assert.equal((await f.fetch(`${f.base}/v1/backend/events`)).status, 401);
+  const signIn = await f.fetch(`${f.base}/v1/session`, {
+    method: "POST", headers: { Origin: f.base, "Content-Type": "application/json" },
+    body: JSON.stringify({ launchToken: f.sessions.launchToken() })
+  });
+  const cookie = signIn.headers.get("set-cookie")!.split(";")[0]!;
+  async function subscribe() {
+    return new Promise<{ completed: Promise<string> }>((resolve, reject) => {
+      const request = httpRequest(`${f.base}/v1/backend/events`, {
+        agent: f.agent, headers: { Cookie: cookie }
+      }, (response) => {
+        if (response.statusCode !== 200) { response.resume(); reject(new Error("Event subscription failed.")); return; }
+        let text = "";
+        const completed = new Promise<string>((done, fail) => {
+          response.on("error", fail);
+          response.on("end", () => done(text));
+        });
+        response.on("data", (chunk: Buffer) => {
+          text += chunk.toString();
+          if (text.includes("event: ready")) resolve({ completed });
+        });
+      });
+      request.on("error", reject);
+      request.end();
+    });
+  }
+  for (const action of ["restart", "stop"] as const) {
+    const before = touched;
+    const streams = await Promise.all([subscribe(), subscribe()]);
+    assert.equal(touched, before, "Passive browser subscriptions must not reset idle shutdown.");
+    assert.equal(active, 0, "Long-lived streams must not count as active API work.");
+    const result = await f.fetch(`${f.base}/v1/backend/${action}`, {
+      method: "POST", headers: { "X-Api-Key": apiKey, Origin: f.base }
+    });
+    assert.equal(result.status, 202);
+    for (const text of await Promise.all(streams.map((stream) => stream.completed))) {
+      assert.match(text, /event: lifecycle/);
+      assert.ok(text.includes(`"action":"${action}"`));
+      assert.equal(text.includes(apiKey), false);
+    }
+  }
+  assert.deepEqual(f.runtime.calls, []);
+});
+
 test("dashboard heartbeats only refresh activity after user input; MCP requests count as activity", async (t) => {
   let activityCount = 0;
   const { base, fetch, sessions } = await fixture(t, config, undefined, undefined, undefined, {
@@ -593,6 +681,65 @@ test("adoption persists the existing identity without replacing it and enables d
   assert.equal(runtime.containers.size, 1);
   assert.equal((await complete(await request("/v1/deployments/adopted?target=windows", "DELETE"))).status, "succeeded");
   assert.equal(runtime.containers.size, 0);
+});
+
+test("container CLI inspects, adopts and controls the selected existing identity through the shared API", async (t) => {
+  const f = await fixture(t);
+  const existing: ContainerView = {
+    id: "c".repeat(64), name: "cli-external", platform: "linux", image: "app:local",
+    managed: false, running: true, state: "running", health: null
+  };
+  f.runtime.containers.set(existing.name, existing);
+  const run = (args: string[]) => executeCli(["container", ...args], new AbortController().signal, {
+    load: async () => ({ config: readMcpSettings({
+      Management__ApiKey: apiKey, LCM__Url: f.base, LCM__PollIntervalMs: "10"
+    }) }),
+    start: async () => {},
+    fetcher: async (url, init) => f.fetch(String(url), init)
+  });
+  assert.equal((await run(["inspect", existing.name, "--platform", "linux"])).exitCode, 0);
+  assert.equal((await run(["stop", existing.id, "--platform", "linux"])).result.error?.code, "container_not_managed");
+  assert.equal(f.runtime.calls.length, 0);
+  assert.equal((await run(["adopt", existing.name, "--platform", "linux", "--id", "cli-adopted"])).exitCode, 0);
+  assert.equal((await f.store.read()).deployments[0]?.instances.linux?.adopted?.id, existing.id);
+  assert.equal(f.runtime.calls.length, 0, "Adoption must not stop or recreate the selected container.");
+  assert.equal((await run(["stop", existing.id, "--platform", "linux", "--dashboard", "never"])).exitCode, 0);
+  assert.equal(existing.running, false);
+  assert.equal((await run(["start", existing.name, "--platform", "linux", "--dashboard", "never"])).exitCode, 0);
+  assert.equal(existing.running, true);
+  assert.ok(f.runtime.calls.every((call) => !call.endsWith(":windows")));
+  assert.equal(f.runtime.containers.get(existing.name)?.id, existing.id);
+});
+
+test("queued container identity guards persist and reject replacements before runtime mutations", async (t) => {
+  const f = await fixture(t);
+  await f.complete(await f.request("/v1/deployments", "POST", { id: "guarded", profile: "demo", target: "linux" }));
+  const selected = [...f.runtime.containers.values()][0]!;
+  selected.id = "a".repeat(64);
+  const invalid = await f.request("/v1/deployments/guarded/stop", "POST", {
+    target: "both", expectedContainerId: selected.id
+  });
+  assert.equal(invalid.status, 400);
+  let release!: () => void;
+  f.runtime.gate = new Promise<void>((resolve) => { release = resolve; });
+  const blocking = await f.request("/v1/deployments", "POST", {
+    id: "blocking", profile: "demo", target: "linux", linuxHostPort: 18081
+  });
+  let response: Response;
+  try {
+    response = await f.request("/v1/deployments/guarded/stop", "POST", {
+      target: "linux", expectedContainerId: selected.id
+    });
+    const queued = await response.clone().json();
+    assert.equal((await f.store.read()).operations.find((entry) => entry.id === queued.id)?.expectedContainerId, selected.id);
+    selected.id = "b".repeat(64);
+  } finally { release(); }
+  await f.complete(blocking);
+  const failed = await f.complete(response);
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.results[0].error.code, "container_changed");
+  assert.equal(selected.running, true);
+  assert.ok(!f.runtime.calls.includes("stop:linux"));
 });
 
 test("legacy Windows deployments are preserved and blocked rather than treated as Docker containers", async (t) => {

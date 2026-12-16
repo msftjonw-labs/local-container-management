@@ -92,9 +92,9 @@ export interface Runtime {
   list(platform: Platform, managerId: string): Promise<ContainerView[]>;
   inspect(platform: Platform, name: string, managerId: string): Promise<ContainerView | undefined>;
   create(platform: Platform, managerId: string, deploymentId: string, instance: Instance): Promise<void>;
-  remove(platform: Platform, managerId: string, deploymentId: string, instance?: Instance): Promise<void>;
-  start(platform: Platform, managerId: string, deploymentId: string, instance?: Instance): Promise<void>;
-  stop(platform: Platform, managerId: string, deploymentId: string, instance?: Instance): Promise<void>;
+  remove(platform: Platform, managerId: string, deploymentId: string, instance?: Instance, expectedContainerId?: string): Promise<void>;
+  start(platform: Platform, managerId: string, deploymentId: string, instance?: Instance, expectedContainerId?: string): Promise<void>;
+  stop(platform: Platform, managerId: string, deploymentId: string, instance?: Instance, expectedContainerId?: string): Promise<void>;
   ready(platform: Platform, managerId: string, deploymentId: string, instance: Instance): Promise<string | undefined>;
   address(platform: Platform, managerId: string, deploymentId: string, instance: Instance): Promise<string | undefined>;
   logs(platform: Platform, managerId: string, deploymentId: string, tail: number, instance?: Instance): Promise<string>;
@@ -332,9 +332,12 @@ export class CliRuntime implements Runtime {
     return this.details(platform, name, managerId);
   }
 
-  private async owned(platform: Platform, managerId: string, deploymentId: string, instance?: Instance): Promise<ContainerView | undefined> {
+  private async owned(platform: Platform, managerId: string, deploymentId: string, instance?: Instance, expectedContainerId?: string): Promise<ContainerView | undefined> {
     const name = containerName(managerId, deploymentId, platform, instance);
     const existing = await this.inspect(platform, name, managerId);
+    if (expectedContainerId && existing?.id !== expectedContainerId) {
+      throw new ManagementError(409, "container_changed", "The selected container was removed or replaced. Refresh inventory before retrying.");
+    }
     if (instance?.adopted) {
       if (existing && existing.id !== instance.adopted.id) throw new ManagementError(409, "ownership_conflict", "The adopted container was replaced outside LCM. Refresh inventory; LCM will not control the replacement.");
       return existing;
@@ -397,23 +400,23 @@ export class CliRuntime implements Runtime {
     await this.command(platform, args, env);
   }
 
-  async remove(platform: Platform, managerId: string, deploymentId: string, instance?: Instance): Promise<void> {
-    const existing = await this.owned(platform, managerId, deploymentId, instance);
+  async remove(platform: Platform, managerId: string, deploymentId: string, instance?: Instance, expectedContainerId?: string): Promise<void> {
+    const existing = await this.owned(platform, managerId, deploymentId, instance, expectedContainerId);
     if (!existing) return;
-    const target = instance?.adopted ? existing.id : existing.name;
+    const target = instance?.adopted || expectedContainerId ? existing.id : existing.name;
     if (existing.running) await this.command(platform, ["stop", target]);
     await this.command(platform, ["rm", target]);
   }
 
-  async start(platform: Platform, managerId: string, deploymentId: string, instance?: Instance): Promise<void> {
-    const existing = await this.owned(platform, managerId, deploymentId, instance);
+  async start(platform: Platform, managerId: string, deploymentId: string, instance?: Instance, expectedContainerId?: string): Promise<void> {
+    const existing = await this.owned(platform, managerId, deploymentId, instance, expectedContainerId);
     if (!existing) throw new ManagementError(404, "container_missing", "Container is missing; use restart to recreate it.");
-    if (!existing.running) await this.command(platform, ["start", instance?.adopted ? existing.id : existing.name]);
+    if (!existing.running) await this.command(platform, ["start", instance?.adopted || expectedContainerId ? existing.id : existing.name]);
   }
 
-  async stop(platform: Platform, managerId: string, deploymentId: string, instance?: Instance): Promise<void> {
-    const existing = await this.owned(platform, managerId, deploymentId, instance);
-    if (existing?.running) await this.command(platform, ["stop", instance?.adopted ? existing.id : existing.name]);
+  async stop(platform: Platform, managerId: string, deploymentId: string, instance?: Instance, expectedContainerId?: string): Promise<void> {
+    const existing = await this.owned(platform, managerId, deploymentId, instance, expectedContainerId);
+    if (existing?.running) await this.command(platform, ["stop", instance?.adopted || expectedContainerId ? existing.id : existing.name]);
   }
 
   async ready(platform: Platform, managerId: string, deploymentId: string, instance: Instance): Promise<string | undefined> {

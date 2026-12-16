@@ -3,52 +3,18 @@ import { copyFile, cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "n
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { applyEdits, modify, parse } from "jsonc-parser";
+import { registerMcp } from "../src/cli/registration.ts";
+export { registerMcp } from "../src/cli/registration.ts";
 import lockfile from "proper-lockfile";
 import { executableSettings } from "../src/management/executable-settings.ts";
 
 const settingsName = "LocalContainerManagement.settings.json";
-const binaries = ["LocalContainerManagement.exe", "LCMCredentials.exe", "node.exe", "mcp.cjs", "THIRD-PARTY-NOTICES.txt"];
+const binaries = ["LocalContainerManagement.exe", "LCMCredentials.exe", "node.exe", "mcp.cjs", "cli.cjs", "lcm.cmd", "THIRD-PARTY-NOTICES.txt"];
+const addedBinaries = new Set(["cli.cjs", "lcm.cmd"]);
 
 async function optionalRead(path) {
   try { return await readFile(path, "utf8"); }
   catch (error) { if (error.code !== "ENOENT") throw error; return undefined; }
-}
-
-async function writeAtomic(path, text) {
-  const temporary = `${path}.${process.pid}.tmp`;
-  try {
-    await writeFile(temporary, text, { flag: "wx" });
-    await rename(temporary, path);
-  } finally {
-    await rm(temporary, { force: true });
-  }
-}
-
-export async function registerMcp(path, kind, directory) {
-  const original = await optionalRead(path);
-  const text = original ?? "{}";
-  const errors = [];
-  const parsed = parse(text, errors, { allowTrailingComma: true });
-  const key = kind === "vscode" ? "servers" : "mcpServers";
-  if (errors.length || !parsed || typeof parsed !== "object" || Array.isArray(parsed) ||
-      (parsed[key] !== undefined && (!parsed[key] || typeof parsed[key] !== "object" || Array.isArray(parsed[key])))) {
-    throw new Error(`Invalid MCP configuration at ${path}; refusing to overwrite it.`);
-  }
-  const entry = {
-    type: kind === "vscode" ? "stdio" : "local",
-    command: join(directory, "node.exe"),
-    args: [join(directory, "mcp.cjs")],
-    env: { LCM__Settings: join(directory, settingsName) },
-    ...(kind === "copilot" ? { tools: ["*"] } : {})
-  };
-  const updated = applyEdits(text, modify(text, [key, "lcm"], entry, {
-    formattingOptions: { insertSpaces: true, tabSize: 2, eol: "\n" }
-  }));
-  if (updated === text) return;
-  await mkdir(dirname(path), { recursive: true });
-  if (original !== undefined) await copyFile(path, `${path}.lcm-backup-${Date.now()}`);
-  await writeAtomic(path, updated);
 }
 
 async function requireOffline(settings) {
@@ -98,7 +64,15 @@ export async function installUser({ sourceDirectory, directory, sourceSettings, 
       }, null, 2) + "\n", { flag: "wx" });
       await rename(stage, directory);
     } else {
-      for (const name of binaries) await copyFile(join(directory, name), join(stage, `${name}.backup`));
+      const backedUp = new Set();
+      for (const name of binaries) {
+        try {
+          await copyFile(join(directory, name), join(stage, `${name}.backup`));
+          backedUp.add(name);
+        } catch (error) {
+          if (error.code !== "ENOENT" || !addedBinaries.has(name)) throw error;
+        }
+      }
       const replaced = [];
       try {
         for (const name of binaries) {
@@ -108,7 +82,10 @@ export async function installUser({ sourceDirectory, directory, sourceSettings, 
       } catch (error) {
         const failures = [];
         for (const name of replaced.reverse()) {
-          try { await rename(join(stage, `${name}.backup`), join(directory, name)); }
+          try {
+            if (backedUp.has(name)) await rename(join(stage, `${name}.backup`), join(directory, name));
+            else await rm(join(directory, name));
+          }
           catch (restoreError) { failures.push(restoreError); }
         }
         if (failures.length) {

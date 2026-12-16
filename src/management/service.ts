@@ -318,14 +318,14 @@ export class ManagementService {
     return this.submit(id, "update", input.target, input, onLaunched);
   }
 
-  action(id: string, action: "delete" | "start" | "stop" | "restart", target: Target, onLaunched?: () => Promise<void>): Promise<Operation> {
-    return this.submit(id, action, target, undefined, onLaunched);
+  action(id: string, action: "delete" | "start" | "stop" | "restart", target: Target, onLaunched?: () => Promise<void>, expectedContainerId?: string): Promise<Operation> {
+    return this.submit(id, action, target, undefined, onLaunched, expectedContainerId);
   }
 
   private async submit(
     id: string, action: Action, target: Target,
     input?: { profile?: string; linuxHostPort?: number },
-    onLaunched?: () => Promise<void>
+    onLaunched?: () => Promise<void>, expectedContainerId?: string
   ): Promise<Operation> {
     if (!this.accepting) throw new ManagementError(503, "service_unavailable", "The management service is stopping or requires recovery.");
     if (target === "windows" && input?.linuxHostPort !== undefined) {
@@ -383,6 +383,7 @@ export class ManagementService {
       deployment.updatedAt = new Date().toISOString();
       const entry: Operation = {
         id: randomUUID(), deploymentId: id, action, target, status: "queued",
+        ...(expectedContainerId ? { expectedContainerId } : {}),
         createdAt: new Date().toISOString(),
         results: selected.map((platform) => ({ platform, status: "pending" }))
       };
@@ -418,6 +419,12 @@ export class ManagementService {
         const instance = deployment.instances[platform];
         if (!instance) throw new Error("Operation instance is missing.");
         this.checkRuntime(platform, instance);
+        if (operation.expectedContainerId) {
+          const current = await this.runtime.inspect(platform, containerName(state.managerId, deployment.id, platform, instance), state.managerId);
+          if (!current || current.id !== operation.expectedContainerId) {
+            throw new ManagementError(409, "container_changed", "The selected container was removed or replaced. Refresh inventory before retrying.");
+          }
+        }
         if (["create", "update", "restart", "start"].includes(operation.action)) {
           this.events.record("info", instance.custom?.pull && !instance.custom.resolvedImage
             ? "Pulling and validating the selected image." : "Validating the selected image.", deployment.id, platform);
@@ -433,7 +440,7 @@ export class ManagementService {
         }
         if (["delete", "update", "restart"].includes(operation.action)) {
           this.events.record("info", "Removing the previous container if present.", deployment.id, platform);
-          await this.runtime.remove(platform, state.managerId, deployment.id, instance);
+          await this.runtime.remove(platform, state.managerId, deployment.id, instance, operation.expectedContainerId);
           if (instance.adopted) {
             delete instance.adopted;
             await this.store.change((next) => {
@@ -447,9 +454,9 @@ export class ManagementService {
           this.events.record("info", "Creating the container.", deployment.id, platform);
           await this.runtime.create(platform, state.managerId, deployment.id, instance);
         } else if (operation.action === "start") {
-          await this.runtime.start(platform, state.managerId, deployment.id, instance);
+          await this.runtime.start(platform, state.managerId, deployment.id, instance, operation.expectedContainerId);
         } else if (operation.action === "stop") {
-          await this.runtime.stop(platform, state.managerId, deployment.id, instance);
+          await this.runtime.stop(platform, state.managerId, deployment.id, instance, operation.expectedContainerId);
         }
         if (!["delete", "stop"].includes(operation.action)) {
           this.events.record("info", "Checking container readiness.", deployment.id, platform);

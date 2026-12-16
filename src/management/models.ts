@@ -52,7 +52,10 @@ export const updateDeployment = z.strictObject({
   linuxHostPort: port.optional()
 }).refine((value) => value.profile !== undefined || value.linuxHostPort !== undefined,
   "Specify a profile or linuxHostPort.");
-export const targetRequest = z.strictObject({ target });
+export const targetRequest = z.strictObject({
+  target, expectedContainerId: z.string().regex(/^[a-f0-9]{64}$/).optional()
+}).refine((value) => value.expectedContainerId === undefined || value.target !== "both",
+  "An expected container identity requires a single platform.");
 export type CreateDeployment = z.infer<typeof createDeployment>;
 export type UpdateDeployment = z.infer<typeof updateDeployment>;
 export const adoptDeployment = z.strictObject({
@@ -100,6 +103,7 @@ export const operation = z.strictObject({
   deploymentId: identifier,
   action: z.enum(["create", "update", "delete", "start", "stop", "restart"]),
   target,
+  expectedContainerId: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   status: z.enum(["queued", "running", "succeeded", "partial", "failed", "interrupted"]),
   createdAt: z.iso.datetime(),
   finishedAt: z.iso.datetime().optional(),

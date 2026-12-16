@@ -208,6 +208,20 @@ test("MCP auto-start directly spawns a headless backend without a shell or Power
   assert.equal(unref.mock.callCount(), 1);
 });
 
+test("MCP auto-start respects CLI cancellation while awaiting backend readiness", async () => {
+  const controller = new AbortController();
+  let launches = 0;
+  const loaded = {
+    config: readMcpSettings({ Management__ApiKey: apiKey }), settingsPath: "C:\\LCM\\LocalContainerManagement.settings.json"
+  };
+  const start = createAutoStartHandler(loaded, { LCM__StartupPollIntervalMs: "10" }, {
+    platform: "win32", checkHealth: async () => false,
+    startExecutable: async () => { launches++; controller.abort(); }
+  }, controller.signal);
+  await assert.rejects(start(), { name: "AbortError" });
+  assert.equal(launches, 1);
+});
+
 test("MCP auto-start reports current-account launch failures without leaking process output", async () => {
   await assert.rejects(launchExecutable("C:\\LCM\\LocalContainerManagement.exe", "C:\\LCM\\settings.json", () => {
     throw new Error("The operation was canceled by the user.");

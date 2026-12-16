@@ -9,6 +9,17 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { ManagementStore } from "../src/management/store.ts";
 
+async function readEvents(reader: ReadableStreamDefaultReader<Uint8Array>, ready = false): Promise<string> {
+  let text = "";
+  const decoder = new TextDecoder();
+  while (true) {
+    const chunk = await reader.read();
+    if (chunk.done) return text;
+    text += decoder.decode(chunk.value, { stream: true });
+    if (ready && text.includes("\n\n")) return text;
+  }
+}
+
 test("restarting the backend preserves a dashboard session and stopping it releases the state lock", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "management-lifecycle-"));
   const probe = createServer();
@@ -52,7 +63,11 @@ await startManagement(process.env, async url => console.log("LAUNCH " + new URL(
   const cookie = signIn.headers.get("set-cookie")!.split(";")[0]!;
   const headers = { Cookie: cookie, Origin: base };
   const before = await (await fetch(`${base}/v1/backend`, { headers })).json();
+  const restartEvents = await fetch(`${base}/v1/backend/events`, { headers });
+  const restartReader = restartEvents.body!.getReader();
+  assert.match(await readEvents(restartReader, true), /event: ready/);
   assert.equal((await fetch(`${base}/v1/backend/restart`, { method: "POST", headers })).status, 202);
+  assert.match(await readEvents(restartReader), /"action":"restart"/);
   let after;
   for (let attempt = 0; attempt < 100; attempt++) {
     await new Promise((resolve) => setTimeout(resolve, 50));
@@ -68,8 +83,12 @@ await startManagement(process.env, async url => console.log("LAUNCH " + new URL(
   }
   assert.ok(after && after.instanceId !== before.instanceId, "A new backend instance should become available.");
   assert.equal((await fetch(`${base}/v1/session`, { headers })).status, 200);
+  const stopEvents = await fetch(`${base}/v1/backend/events`, { headers });
+  const stopReader = stopEvents.body!.getReader();
+  assert.match(await readEvents(stopReader, true), /event: ready/);
   const exited = once(child, "exit");
   assert.equal((await fetch(`${base}/v1/backend/stop`, { method: "POST", headers })).status, 202);
+  assert.match(await readEvents(stopReader), /"action":"stop"/);
   const [code] = await exited;
   assert.equal(code, 0);
   const store = new ManagementStore(directory);

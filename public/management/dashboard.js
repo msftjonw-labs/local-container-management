@@ -11,6 +11,9 @@ let activitySinceHeartbeat = false;
 let heartbeatInFlight = false;
 let lastHeartbeatAt = 0;
 let refreshTask;
+let backendEvents;
+let backendInstanceId;
+let reconnecting = false;
 let profiles = [];
 let profileSignature = "";
 let builds = [];
@@ -46,6 +49,10 @@ function disconnect() {
   clearTimeout(idleTimer);
   clearInterval(heartbeatTimer);
   heartbeatTimer = undefined;
+  backendEvents?.close();
+  backendEvents = undefined;
+  backendInstanceId = undefined;
+  reconnecting = false;
   idle = false;
   activitySinceHeartbeat = false;
   heartbeatInFlight = false;
@@ -62,6 +69,8 @@ function disconnect() {
   logViews.clear();
   editing = undefined;
   $("workspace").hidden = true;
+  $("workspace").inert = false;
+  $("create-fields").disabled = true;
   $("login").hidden = false;
   $("disconnect").hidden = true;
   $("restart-backend").hidden = true;
@@ -82,6 +91,74 @@ function pauseIfIdle() {
   $("connection").textContent = "Idle / polling paused";
   message("Dashboard polling is paused after 15 minutes of inactivity. The backend will shut down after its idle timeout; launch LocalContainerManagement.exe again to reconnect.");
   return true;
+}
+
+function backendStopped() {
+  disconnect();
+  $("login").hidden = true;
+  $("connection").textContent = "Backend stopped";
+  message("The backend is stopping or has stopped. Containers keep running. If your browser keeps this tab open, you can close it manually. Run lcm backend start, then lcm frontend launch to return.");
+  try { window.close(); }
+  catch (error) {
+    message(`The backend is stopping or has stopped. Your browser could not close this tab (${error.message}); close it manually. Containers keep running.`, true);
+  }
+}
+
+async function reconnectBackend(previous, requireNewInstance = true) {
+  if (reconnecting) return;
+  disconnect();
+  reconnecting = true;
+  const current = session;
+  $("login").hidden = true;
+  $("connection").textContent = requireNewInstance ? "Restarting backend" : "Reconnecting backend";
+  message("Waiting for the backend; this page will reconnect and refresh automatically. Accepted work may need to finish first.");
+  while (current === session) {
+    try {
+      const response = await fetch("/v1/backend", {
+        credentials: "same-origin", cache: "no-store",
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)])
+      });
+      if (current !== session) return;
+      if (response.status === 401) {
+        disconnect();
+        message("Your session has ended. Run lcm frontend launch for a new sign-in link.", true);
+        return;
+      }
+      if (response.ok) {
+        const backend = await response.json();
+        if (current !== session) return;
+        if (!requireNewInstance || backend.instanceId !== previous) {
+          await connect();
+          return;
+        }
+      } else {
+        message(`Backend returned HTTP ${response.status}; reconnecting automatically.`, true);
+      }
+    } catch (error) {
+      if (current !== session || error.name === "AbortError") return;
+      message(`Backend is not ready (${error.message}); reconnecting automatically.`, true);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+}
+
+function watchBackend() {
+  backendEvents?.close();
+  const events = new EventSource("/v1/backend/events");
+  backendEvents = events;
+  events.addEventListener("ready", (event) => {
+    if (events !== backendEvents) return;
+    backendInstanceId = JSON.parse(event.data).instanceId;
+  });
+  events.addEventListener("lifecycle", (event) => {
+    if (events !== backendEvents) return;
+    const change = JSON.parse(event.data);
+    if (change.action === "stop") backendStopped();
+    else if (change.action === "restart") void reconnectBackend(change.instanceId);
+  });
+  events.onerror = () => {
+    if (events === backendEvents && connected) void reconnectBackend(backendInstanceId, false);
+  };
 }
 
 function activity() {
@@ -123,8 +200,7 @@ async function sendHeartbeat() {
   } catch (error) {
     if (current !== session || error.name === "AbortError") return;
     if (error instanceof TypeError) {
-      disconnect();
-      message("The management backend is no longer available. Launch LocalContainerManagement.exe to reconnect.", true);
+      void reconnectBackend(backendInstanceId, false);
     } else {
       message(`Backend heartbeat failed: ${error.message}`, true);
     }
@@ -468,14 +544,14 @@ async function connect(launchToken) {
     } else {
       await api("/v1/session");
     }
+    if (current !== session) return;
     connected = true;
+    watchBackend();
     lastActivity = Date.now();
     activitySinceHeartbeat = true;
     idleTimer = setTimeout(pauseIfIdle, 15 * 60 * 1000);
     heartbeatTimer = setInterval(() => { void sendHeartbeat(); }, 30_000);
     void sendHeartbeat();
-    await refresh();
-    if (current !== session) return;
     $("workspace").hidden = false;
     $("login").hidden = true;
     $("disconnect").hidden = false;
@@ -485,6 +561,10 @@ async function connect(launchToken) {
     $("create-fields").disabled = false;
     $("connection").textContent = "Connected / localhost";
     message("Connected. Runtime access failures appear in the overview.");
+    try { await refresh(); }
+    catch (error) {
+      if (current === session && error.name !== "AbortError") message(`Connected, but inventory refresh failed: ${error.message}`, true);
+    }
   } catch (error) {
     if (current === session && error.name !== "AbortError") {
       disconnect();
@@ -504,33 +584,7 @@ $("restart-backend").addEventListener("click", async () => {
   try {
     const previous = await api("/v1/backend");
     await api("/v1/backend/restart", "POST");
-    connected = false;
-    clearTimeout(timer);
-    clearTimeout(idleTimer);
-    $("workspace").inert = true;
-    $("connection").textContent = "Restarting backend";
-    message("Restarting the backend; waiting for it to come back.");
-    const deadline = Date.now() + 120_000;
-    while (Date.now() < deadline && current === session) {
-      await new Promise((resolve) => setTimeout(resolve, 1000));
-      try {
-        const backend = await api("/v1/backend");
-        if (backend.instanceId === previous.instanceId) continue;
-        connected = true;
-        idle = false;
-        lastActivity = Date.now();
-        activitySinceHeartbeat = true;
-        idleTimer = setTimeout(pauseIfIdle, 15 * 60 * 1000);
-        void sendHeartbeat();
-        await refresh();
-        message("Backend restarted. Containers were not stopped.");
-        $("connection").textContent = "Connected / localhost";
-        return;
-      } catch (error) {
-        if (!(error instanceof TypeError)) throw error;
-      }
-    }
-    if (current === session) message("Backend did not restart within two minutes. Check the backend and refresh this page.", true);
+    if (current === session) void reconnectBackend(previous.instanceId);
   } catch (error) {
     if (current === session && error.name !== "AbortError") message(`Backend restart failed: ${error.message}`, true);
   } finally {
@@ -542,8 +596,7 @@ $("stop-backend").addEventListener("click", async () => {
   if (!confirm("Stop the management backend? Running containers will not be stopped.")) return;
   try {
     await api("/v1/backend/stop", "POST");
-    disconnect();
-    message("Backend stopped. Launch Local Container Management to reconnect.");
+    backendStopped();
   } catch (error) {
     if (error.name !== "AbortError") message(`Backend stop failed: ${error.message}`, true);
   }

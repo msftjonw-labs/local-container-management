@@ -58,18 +58,20 @@ export class LcmClient {
   private readonly config: McpSettings;
   private readonly fetcher: typeof fetch;
   private readonly bootstrap?: () => Promise<void>;
+  private readonly headers: Record<string, string>;
 
-  constructor(config: McpSettings, fetcher: typeof fetch = fetch, bootstrap?: () => Promise<void>) {
+  constructor(config: McpSettings, fetcher: typeof fetch = fetch, bootstrap?: () => Promise<void>, headers: Record<string, string> = {}) {
     this.config = config;
     this.fetcher = fetcher;
     this.bootstrap = bootstrap;
+    this.headers = headers;
   }
 
   private async send(path: string, signal: AbortSignal, method = "GET", body?: unknown): Promise<unknown> {
     const discovery = path.split("?")[0] === "/v1/build-environment" || path === "/v1/projects/inspect";
     const response = await this.fetcher(`${this.config.baseUrl}${path}`, {
       method,
-      headers: { "X-Api-Key": this.config.apiKey, "Content-Type": "application/json" },
+      headers: { ...this.headers, "X-Api-Key": this.config.apiKey, "Content-Type": "application/json" },
       redirect: "error",
       signal: AbortSignal.any([signal, AbortSignal.timeout(discovery ? 150_000 : 15_000)]),
       ...(body === undefined ? {} : { body: JSON.stringify(body) })

@@ -42,6 +42,9 @@ export async function startManagement(
   };
   const launch = async () => {
     if (!openDashboard) throw new ManagementError(503, "browser_unavailable", "Browser launch is unavailable.");
+    if (stopping || lifecyclePending || !running) {
+      throw new ManagementError(503, "service_unavailable", "The backend is stopping or restarting; dashboard opening is unavailable.");
+    }
     activity.touch();
     await openDashboard(`http://127.0.0.1:${settings.Management__Port}/#launch=${sessions.launchToken()}`);
   };
@@ -68,7 +71,7 @@ export async function startManagement(
       lifecyclePending = true;
       return () => {
         transition = (async () => {
-          await stopRunning();
+          await stopRunning(action);
           if (action === "restart" && !stopping) {
             await start();
             lifecyclePending = false;
@@ -103,11 +106,12 @@ export async function startManagement(
     activity.touch();
     console.info(`Container management API listening at http://127.0.0.1:${settings.Management__Port}.`);
   }
-  async function stopRunning(): Promise<void> {
+  async function stopRunning(action: "restart" | "stop" = "stop"): Promise<void> {
     const current = running;
     if (!current) return;
     running = undefined;
     current.service.stopAccepting();
+    current.server.notifyLifecycle(action);
     await new Promise<void>((resolve, reject) => {
       current.server.close((error) => error ? reject(error) : resolve());
       current.server.closeIdleConnections();

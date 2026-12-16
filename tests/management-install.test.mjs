@@ -44,7 +44,7 @@ test("per-user installation migrates state and encrypted credentials without rep
   const state = join(root, "original-state");
   await mkdir(sourceDirectory);
   await mkdir(state);
-  const binaries = ["LocalContainerManagement.exe", "LCMCredentials.exe", "node.exe", "mcp.cjs", "THIRD-PARTY-NOTICES.txt"];
+  const binaries = ["LocalContainerManagement.exe", "LCMCredentials.exe", "node.exe", "mcp.cjs", "cli.cjs", "lcm.cmd", "THIRD-PARTY-NOTICES.txt"];
   for (const name of binaries) await writeFile(join(sourceDirectory, name), "package-v1");
   await writeFile(join(state, "management.json"), '{"deployments":["retained"]}');
   const config = join(root, "management.config.json");
@@ -62,10 +62,14 @@ test("per-user installation migrates state and encrypted credentials without rep
   assert.equal(await readFile(settings.credentialsFile, "utf8"), "encrypted-not-a-secret");
   assert.equal(await readFile(join(settings.dataDirectory, "management.json"), "utf8"), '{"deployments":["retained"]}');
   await writeFile(settings.configFile, '{"profiles":{"local":"keep"}}');
+  await rm(join(directory, "cli.cjs"));
+  await rm(join(directory, "lcm.cmd"));
   for (const name of binaries) await writeFile(join(sourceDirectory, name), "package-v2");
   await installUser({ sourceDirectory, directory, sourceSettings });
   assert.equal(await readFile(settings.configFile, "utf8"), '{"profiles":{"local":"keep"}}');
   assert.equal(await readFile(join(directory, "mcp.cjs"), "utf8"), "package-v2");
+  assert.equal(await readFile(join(directory, "cli.cjs"), "utf8"), "package-v2");
+  assert.equal(await readFile(join(directory, "lcm.cmd"), "utf8"), "package-v2");
   assert.equal(await readFile(credentialPath, "utf8"), "encrypted-not-a-secret");
 
   const failed = join(root, "incomplete");

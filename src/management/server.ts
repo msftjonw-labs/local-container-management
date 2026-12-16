@@ -51,7 +51,8 @@ export function createManagementApi(
   if (apiKey.trim().length < 32) throw new Error("Management API key must have at least 32 non-blank characters.");
   const expectedKey = createHash("sha256").update(apiKey).digest();
   const instanceId = randomUUID();
-  return createServer({ requestTimeout: 15_000, headersTimeout: 10_000 }, (request, response) => {
+  const dashboardConnections = new Set<ServerResponse>();
+  const server = createServer({ requestTimeout: 15_000, headersTimeout: 10_000 }, (request, response) => {
     const endRequest = activity.beginRequest();
     let requestEnded = false;
     const finishRequest = () => {
@@ -73,6 +74,14 @@ export function createManagementApi(
         json(response, status, { status, code: problem.code, title: problem.message });
       }
     }).finally(finishRequest);
+  });
+  return Object.assign(server, {
+    notifyLifecycle(action: "restart" | "stop") {
+      for (const response of dashboardConnections) {
+        response.end(`event: lifecycle\ndata: ${JSON.stringify({ action, instanceId })}\n\n`);
+      }
+      dashboardConnections.clear();
+    }
   });
 
   function accepted(response: ServerResponse, operation: Operation): void {
@@ -148,6 +157,11 @@ export function createManagementApi(
       activity.touch();
     }
     const query = Object.fromEntries(url.searchParams);
+    const dashboard = request.headersDistinct["x-lcm-dashboard"];
+    if (dashboard && (dashboard.length !== 1 || !["auto", "never"].includes(dashboard[0]!))) {
+      throw new ManagementError(400, "invalid_dashboard_policy", "X-LCM-Dashboard must be auto or never.");
+    }
+    const launchAfterOperation = key && dashboard?.[0] !== "never" ? openBrowser : undefined;
     if ([...url.searchParams.keys()].some((key) => url.searchParams.getAll(key).length > 1)) {
       throw new ManagementError(400, "duplicate_parameter", "Query parameters must not be repeated.");
     }
@@ -173,6 +187,19 @@ export function createManagementApi(
     } else if (method === "GET" && path === "/v1/backend") {
       z.strictObject({}).parse(query);
       json(response, 200, { instanceId, version: lcmVersion, buildApiVersion, features: buildFeatures });
+    } else if (method === "GET" && path === "/v1/backend/events") {
+      z.strictObject({}).parse(query);
+      response.writeHead(200, { "Content-Type": "text/event-stream", "X-Accel-Buffering": "no" });
+      response.write(`retry: 1000\nevent: ready\ndata: ${JSON.stringify({ instanceId })}\n\n`);
+      dashboardConnections.add(response);
+      const keepAlive = setInterval(() => {
+        if (!key && !sessions.authenticated(request.headers.cookie)) response.end();
+        else response.write(": keep-alive\n\n");
+      }, 15_000);
+      response.once("close", () => {
+        clearInterval(keepAlive);
+        dashboardConnections.delete(response);
+      });
     } else if (method === "GET" && path === "/v1/build-environment") {
       const input = z.strictObject({ target: target.default("both") }).parse(query);
       json(response, 200, await service.buildEnvironment(input));
@@ -210,7 +237,7 @@ export function createManagementApi(
       json(response, 201, await service.adopt(adoptDeployment.parse(await body(request))));
     } else if (method === "POST" && path === "/v1/deployments") {
       z.strictObject({}).parse(query);
-      accepted(response, await service.create(createDeployment.parse(await body(request)), key ? openBrowser : undefined));
+      accepted(response, await service.create(createDeployment.parse(await body(request)), launchAfterOperation));
     } else if (method === "GET" && path === "/v1/operations") {
       z.strictObject({}).parse(query);
       json(response, 200, await service.operations());
@@ -233,7 +260,7 @@ export function createManagementApi(
         json(response, 200, await service.deployment(id));
       } else if (!action && method === "PATCH") {
         z.strictObject({}).parse(query);
-        accepted(response, await service.update(id, updateDeployment.parse(await body(request)), key ? openBrowser : undefined));
+        accepted(response, await service.update(id, updateDeployment.parse(await body(request)), launchAfterOperation));
       } else if (!action && method === "DELETE") {
         const input = z.strictObject({ target }).parse(query);
         accepted(response, await service.action(id, "delete", input.target));
@@ -247,7 +274,8 @@ export function createManagementApi(
         json(response, 200, await service.logSnapshot(id, input.platform, input.tail));
       } else if ((action === "start" || action === "stop" || action === "restart") && method === "POST") {
         z.strictObject({}).parse(query);
-        accepted(response, await service.action(id, action, targetRequest.parse(await body(request)).target, key ? openBrowser : undefined));
+        const input = targetRequest.parse(await body(request));
+        accepted(response, await service.action(id, action, input.target, launchAfterOperation, input.expectedContainerId));
       } else {
         throw new ManagementError(404, "not_found", "Endpoint does not exist.");
       }

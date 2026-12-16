@@ -40,7 +40,8 @@ export async function loadMcpSettings(
       }
     }
   }
-  path ??= fileURLToPath(new URL("../../release/LocalContainerManagement.settings.json", import.meta.url));
+  path ??= fileURLToPath(new URL(import.meta.url.endsWith(".cjs")
+    ? "./LocalContainerManagement.settings.json" : "../../release/LocalContainerManagement.settings.json", import.meta.url));
   let saved: Awaited<ReturnType<typeof executableSettings>>;
   try {
     saved = await executableSettings(path);
@@ -64,7 +65,7 @@ export async function loadMcpSettings(
 
 interface AutoStartRuntime {
   readonly platform: string;
-  checkHealth(baseUrl: string): Promise<boolean>;
+  checkHealth(baseUrl: string, signal?: AbortSignal): Promise<boolean>;
   startExecutable(path: string, settingsPath: string): Promise<void>;
 }
 
@@ -86,9 +87,11 @@ export async function launchExecutable(path: string, settingsPath: string, start
 
 const runtime: AutoStartRuntime = {
   platform: process.platform,
-  async checkHealth(baseUrl) {
+  async checkHealth(baseUrl, signal) {
     try {
-      const response = await fetch(`${baseUrl}/healthz`, { redirect: "error", signal: AbortSignal.timeout(2_000) });
+      const response = await fetch(`${baseUrl}/healthz`, {
+        redirect: "error", signal: AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(2_000)])
+      });
       return response.ok;
     } catch {
       return false;
@@ -101,7 +104,8 @@ const runtime: AutoStartRuntime = {
 };
 
 export function createAutoStartHandler(
-  loaded: LoadedMcpSettings, env: NodeJS.ProcessEnv = process.env, autoStartRuntime: AutoStartRuntime = runtime
+  loaded: LoadedMcpSettings, env: NodeJS.ProcessEnv = process.env, autoStartRuntime: AutoStartRuntime = runtime,
+  signal?: AbortSignal
 ): () => Promise<void> {
   const parseAutoStart = (value: string | undefined) => {
     if (value === undefined) return undefined;
@@ -117,15 +121,17 @@ export function createAutoStartHandler(
   });
   let pending: Promise<void> | undefined;
   return () => {
-    pending ??= ensureAvailable(loaded, launch, autoStartRuntime).finally(() => { pending = undefined; });
+    pending ??= ensureAvailable(loaded, launch, autoStartRuntime, signal).finally(() => { pending = undefined; });
     return pending;
   };
 }
 
 async function ensureAvailable(
-  loaded: LoadedMcpSettings, launch: z.output<typeof launchSettings>, autoStartRuntime: AutoStartRuntime
+  loaded: LoadedMcpSettings, launch: z.output<typeof launchSettings>, autoStartRuntime: AutoStartRuntime, signal?: AbortSignal
 ): Promise<void> {
-  if (await autoStartRuntime.checkHealth(loaded.config.baseUrl)) return;
+  signal?.throwIfAborted();
+  if (await autoStartRuntime.checkHealth(loaded.config.baseUrl, signal)) return;
+  signal?.throwIfAborted();
   if (!launch.autoStart) {
     throw new Error("LCM backend is unavailable. Start LocalContainerManagement.exe, or enable LCM__AutoStart.");
   }
@@ -140,8 +146,9 @@ async function ensureAvailable(
   await autoStartRuntime.startExecutable(executablePath, loaded.settingsPath);
   const start = Date.now();
   while (Date.now() - start < launch.startupTimeoutMs) {
-    await delay(launch.startupPollIntervalMs);
-    if (await autoStartRuntime.checkHealth(loaded.config.baseUrl)) return;
+    await delay(launch.startupPollIntervalMs, undefined, { signal });
+    if (await autoStartRuntime.checkHealth(loaded.config.baseUrl, signal)) return;
+    signal?.throwIfAborted();
   }
   throw new Error("LCM backend did not become ready after launch. Check backend.log, executable settings and runtime prerequisites.");
 }
